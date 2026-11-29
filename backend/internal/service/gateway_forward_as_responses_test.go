@@ -120,14 +120,19 @@ func TestAdaptResponsesClientToolsForAnthropic_FlattensNamespace(t *testing.T) {
 
 	var request map[string]any
 	require.NoError(t, json.Unmarshal(adapted, &request))
-	tools := request["tools"].([]any)
+	tools, ok := request["tools"].([]any)
+	require.True(t, ok)
 	require.Len(t, tools, 1)
-	tool := tools[0].(map[string]any)
+	tool, ok := tools[0].(map[string]any)
+	require.True(t, ok)
 	require.Equal(t, "function", tool["type"])
 	require.Equal(t, "codex_app__read_thread", tool["name"])
 
-	input := request["input"].([]any)
-	call := input[0].(map[string]any)
+	input, ok := request["input"].([]any)
+	require.True(t, ok)
+	require.NotEmpty(t, input)
+	call, ok := input[0].(map[string]any)
+	require.True(t, ok)
 	require.Equal(t, "codex_app__read_thread", call["name"])
 	require.NotContains(t, call, "namespace")
 }
@@ -153,14 +158,22 @@ func TestAdaptResponsesClientToolsForAnthropic_LiftsAdditionalTools(t *testing.T
 
 	var request map[string]any
 	require.NoError(t, json.Unmarshal(adapted, &request))
-	tools := request["tools"].([]any)
+	tools, ok := request["tools"].([]any)
+	require.True(t, ok)
 	require.Len(t, tools, 2)
-	require.Equal(t, "function", tools[0].(map[string]any)["type"])
-	require.Equal(t, "codex_app__read_thread", tools[1].(map[string]any)["name"])
+	tool, ok := tools[0].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "function", tool["type"])
+	tool, ok = tools[1].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "codex_app__read_thread", tool["name"])
 
-	input := request["input"].([]any)
+	input, ok := request["input"].([]any)
+	require.True(t, ok)
 	require.Len(t, input, 1)
-	require.Equal(t, "message", input[0].(map[string]any)["type"])
+	message, ok := input[0].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "message", message["type"])
 }
 
 func TestAdaptResponsesClientToolsForAnthropic_NormalizesBareNamespaceHistoryForKiro(t *testing.T) {
@@ -884,4 +897,33 @@ func TestClaude55BridgeValidatesThinkingOnlyForAnthropic(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestHandleResponsesBufferedStreamingResponse_ThinkingTokensBecomeReasoningTokens(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_buffered_thinking"}},
+		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4.5","stop_reason":"","usage":{"input_tokens":12,"output_tokens":1}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":120,"output_tokens_details":{"thinking_tokens":40}}}`,
+			``,
+		}, "\n"))),
+	}
+
+	result, err := (&GatewayService{}).handleResponsesBufferedStreamingResponse(resp, c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+	require.NoError(t, err)
+	require.Equal(t, 120, result.Usage.OutputTokens)
+	require.Equal(t, int64(120), gjson.Get(rec.Body.String(), "usage.output_tokens").Int())
+	require.Equal(t, int64(40), gjson.Get(rec.Body.String(), "usage.output_tokens_details.reasoning_tokens").Int())
 }

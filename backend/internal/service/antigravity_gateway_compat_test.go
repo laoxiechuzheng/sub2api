@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -200,10 +201,62 @@ func TestAntigravityCompatToolSchemaItemsMatchSelectedType(t *testing.T) {
 	}
 }
 
+func TestConvertAntigravityCompatResponsesToAnthropic_VersionlessCodex(t *testing.T) {
+	const identity = "You are Codex, a coding agent."
+	const task = "\n  Keep subsequent instructions and GPT-6 model ids."
+	for _, placement := range []string{"instructions", "system/string", "system/array", "developer/string", "developer/array"} {
+		for _, text := range []string{identity + task, "Example:\n" + identity, identity + "example", "You are Codex, a coding agent helping with tests."} {
+			t.Run(placement+"/"+text, func(t *testing.T) {
+				input := []map[string]any{{"role": "user", "content": identity}}
+				body := map[string]any{
+					"model": "gemini-3.1-pro-high",
+					"tools": []map[string]any{{
+						"type": "function", "name": "example", "description": identity,
+						"parameters": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string", "description": identity}}},
+					}},
+				}
+				if placement == "instructions" {
+					body["instructions"] = text
+				} else {
+					role, form, _ := strings.Cut(placement, "/")
+					var content any = text
+					if form == "array" {
+						content = []map[string]string{{"type": "input_text", "text": text}}
+					}
+					input = append([]map[string]any{{"role": role, "content": content}}, input...)
+				}
+				body["input"] = input
+				encoded, err := json.Marshal(body)
+				require.NoError(t, err)
+				var request apicompat.ResponsesRequest
+				require.NoError(t, json.Unmarshal(encoded, &request))
+				got, err := convertAntigravityCompatResponsesToAnthropic(&request)
+				require.NoError(t, err)
+				want := text
+				if text == identity+task {
+					want = "You are an AI agent." + task
+				}
+				var system string
+				require.NoError(t, json.Unmarshal(got.System, &system))
+				require.Equal(t, want, system)
+				require.Len(t, got.Messages, 1)
+				require.Equal(t, "user", got.Messages[0].Role)
+				var userText string
+				require.NoError(t, json.Unmarshal(got.Messages[0].Content, &userText))
+				require.Equal(t, identity, userText)
+				require.Len(t, got.Tools, 1)
+				require.Equal(t, "example", got.Tools[0].Name)
+				require.Equal(t, identity, got.Tools[0].Description)
+				require.JSONEq(t, gjson.GetBytes(encoded, "tools.0.parameters").Raw, string(got.Tools[0].InputSchema))
+			})
+		}
+	}
+}
+
 func TestAntigravitySystemIdentityAcrossProtocols(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const task = "\nKeep GPT-5.6, gpt-6 and Claude model ids unchanged."
-	for _, identity := range []string{"You are Codex, based on GPT-5.6.", "You are Codex, an agent based on GPT-6.", "You are GPT-6 running in the Codex CLI.", "You are Claude Code, Anthropic's official CLI for Claude."} {
+	for _, identity := range []string{"You are Codex, based on GPT-5.6.", "You are Codex, an agent based on GPT-6.", "You are Codex, a coding agent.", "You are GPT-6 running in the Codex CLI.", "You are Claude Code, Anthropic's official CLI for Claude."} {
 		for _, model := range []string{"gemini-3.1-pro-high", "claude-sonnet-4-6"} {
 			for _, protocol := range []string{"responses", "chat", "messages"} {
 				for _, arraySystem := range []bool{false, true} {
@@ -1180,27 +1233,31 @@ func TestAntigravityCompatHandlerPreContentKeepalive(t *testing.T) {
 }
 
 func TestAntigravityCompatHandlerRepeatsPreContentKeepalive(t *testing.T) {
-	svc := newAntigravityCompatService(config.GatewayConfig{
-		MaxLineSize: defaultMaxLineSize, StreamDataIntervalTimeout: 30, StreamKeepaliveInterval: 0,
-	}, nil)
-	c, recorder := newAntigravityCompatContext(http.MethodPost, "/", nil)
-	reader, pipeWriter := io.Pipe()
-	defer func() { _ = reader.Close() }()
-	resp := &http.Response{StatusCode: http.StatusOK, Body: reader}
-	done := make(chan error, 1)
-	go func() {
-		_, err := svc.handleAntigravityCompatStreamWithKeepaliveInterval(
-			c, resp, time.Now().Add(-15*time.Millisecond), "gemini-3.1-pro",
-			newAntigravityResponsesStreamAdapter("gemini-3.1-pro"), "test", 15*time.Millisecond, time.Second,
-		)
-		done <- err
-	}()
-	time.Sleep(55 * time.Millisecond)
-	require.NoError(t, pipeWriter.Close())
-	require.Error(t, <-done)
-	require.GreaterOrEqual(t, strings.Count(recorder.Body.String(), ": ping\n\n"), 3)
-	require.Contains(t, recorder.Body.String(), "event: error")
-	require.True(t, IsResponseCommitted(c))
+	synctest.Test(t, func(t *testing.T) {
+		svc := newAntigravityCompatService(config.GatewayConfig{
+			MaxLineSize: defaultMaxLineSize, StreamDataIntervalTimeout: 30, StreamKeepaliveInterval: 0,
+		}, nil)
+		c, recorder := newAntigravityCompatContext(http.MethodPost, "/", nil)
+		reader, pipeWriter := io.Pipe()
+		defer func() { _ = reader.Close() }()
+		resp := &http.Response{StatusCode: http.StatusOK, Body: reader}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.handleAntigravityCompatStreamWithKeepaliveInterval(
+				c, resp, time.Now().Add(-15*time.Millisecond), "gemini-3.1-pro",
+				newAntigravityResponsesStreamAdapter("gemini-3.1-pro"), "test", 15*time.Millisecond, time.Second,
+			)
+			done <- err
+		}()
+		// Start the handler and scanner before advancing the virtual clock.
+		synctest.Wait()
+		time.Sleep(55 * time.Millisecond)
+		require.NoError(t, pipeWriter.Close())
+		require.Error(t, <-done)
+		require.GreaterOrEqual(t, strings.Count(recorder.Body.String(), ": ping\n\n"), 3)
+		require.Contains(t, recorder.Body.String(), "event: error")
+		require.True(t, IsResponseCommitted(c))
+	})
 }
 
 func TestAntigravityCompatHandlerPreContentDeadlineWithCommentOnlyStream(t *testing.T) {
@@ -1416,6 +1473,25 @@ func TestAntigravityCompatGeminiThinkingConfig(t *testing.T) {
 		require.True(t, cfg.Get("includeThoughts").Bool(), "thinkingConfig=%s", cfg.Raw)
 	})
 
+	t.Run("streaming chat can omit includeThoughts and keep the requested effort", func(t *testing.T) {
+		reply := antigravityCompatSuccessResponse()
+		reply.Body = io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"summary"},{"text":"answer"}]},"finishReason":"STOP"}]}}` + "\n\n"))
+		upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{reply}}
+		svc := newAntigravityCompatService(config.GatewayConfig{AntigravityGeminiOmitIncludeThoughts: true}, upstream)
+		account := newAntigravityCompatAccount(AccountTypeOAuth)
+		account.Credentials["model_mapping"] = map[string]any{"gemini-3.5-flash": "gemini-3.5-flash"}
+		body := []byte(`{"model":"gemini-3.5-flash","reasoning_effort":"medium","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+		c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", body)
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
+		require.NoError(t, err)
+		require.Len(t, upstream.requestBodies, 1)
+		cfg := gjson.GetBytes(upstream.requestBodies[0], "request.generationConfig.thinkingConfig")
+		require.False(t, cfg.Get("includeThoughts").Exists())
+		require.Equal(t, "medium", cfg.Get("thinkingLevel").String())
+		require.Contains(t, recorder.Body.String(), `"reasoning_content":"summary"`)
+		require.Contains(t, recorder.Body.String(), `"content":"answer"`)
+	})
+
 	t.Run("non-streaming responses do not force includeThoughts", func(t *testing.T) {
 		upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
 		svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
@@ -1432,6 +1508,209 @@ func TestAntigravityCompatGeminiThinkingConfig(t *testing.T) {
 		require.Len(t, upstream.requestBodies, 1)
 		require.False(t, gjson.GetBytes(upstream.requestBodies[0], "request.generationConfig.thinkingConfig.includeThoughts").Bool())
 	})
+}
+
+// Google 在 5h/周配额窗口耗尽时返回的 429：带 QUOTA_EXHAUSTED 与 quotaResetDelay。
+const quotaExhaustedAntigravity429Body = `{"error":{"code":429,"message":"You have exhausted your capacity on this model. Your quota will reset after 2h.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h0m0s"}}]}}`
+
+func TestAntigravityCompatQuotaExhaustedUsesWireModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const requested = "gemini-4-argon"
+	const wireModel = "gemini-4-argon-high"
+	for _, tc := range []struct {
+		name, plan, body, wantModel, wantFamily string
+	}{
+		{"pro/no-model", "Pro", quotaExhaustedAntigravity429Body, wireModel, antigravityArgonModelRateLimitKey},
+		{"ultra/no-model", "Ultra", quotaExhaustedAntigravity429Body, wireModel, antigravityGeminiModelRateLimitKey},
+		{"pro/trusted-model", "Pro", strings.Replace(quotaExhaustedAntigravity429Body, `"quotaResetDelay"`, `"model":"publishers/google/models/gemini-4-argon-medium","quotaResetDelay"`, 1), "gemini-4-argon-medium", antigravityArgonModelRateLimitKey},
+		{"pro/untrusted-model", "Pro", strings.Replace(quotaExhaustedAntigravity429Body, `"metadata":`, `"model":"gemini-4-neon","metadata":`, 1), wireModel, antigravityArgonModelRateLimitKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			account.Credentials["plan_type"] = tc.plan
+			account.Credentials["model_mapping"] = map[string]any{requested: requested, wireModel: wireModel}
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}}}
+			svc := newAntigravityCompatService(config.GatewayConfig{AntigravityGeminiOmitIncludeThoughts: true}, upstream)
+			repo := &stubAntigravityAccountRepo{}
+			svc.accountRepo = repo
+			body := []byte(`{"model":"gemini-4-argon","stream":true,"input":"test","reasoning":{"effort":"high"}}`)
+			c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+			// 不带 wire model 的旧回退仅能查到裸名；家族级键相同会掩盖精确键错位。
+			require.Equal(t, requested, resolveFinalAntigravityModelKey(c.Request.Context(), account, requested))
+			result, err := svc.ForwardAsResponses(c.Request.Context(), c, account, body, nil)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+			require.Nil(t, result)
+			require.False(t, c.Writer.Written())
+			require.Len(t, upstream.requestBodies, 1)
+			require.Equal(t, wireModel, gjson.GetBytes(upstream.requestBodies[0], "model").String())
+			require.Len(t, repo.modelRateLimitCalls, 2)
+			require.Equal(t, tc.wantModel, repo.modelRateLimitCalls[0].modelKey)
+			require.Equal(t, tc.wantFamily, repo.modelRateLimitCalls[1].modelKey)
+			require.Empty(t, repo.rateCalls)
+
+			if tc.wantModel == wireModel {
+				// 单独回放精确限流键，确认预检不是靠家族键碰巧命中。
+				now := time.Now()
+				setAccountModelRateLimitSnapshot(account, wireModel, now.Add(time.Minute), "", now)
+				c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+				_, err := svc.ForwardAsResponses(c.Request.Context(), c, account, body, nil)
+				require.ErrorAs(t, err, &failover)
+				require.Len(t, upstream.requestBodies, 1, "wire-model cooldown must block before the next upstream request")
+			}
+		})
+	}
+}
+
+func TestAntigravityMessagesRectifierQuotaExhaustedUsesWireModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const requested = "gemini-4-argon"
+	const wireModel = "gemini-4-argon-high"
+	for _, tc := range []struct{ name, message string }{
+		{"signature", "invalid thought_signature"},
+		{"budget", "thinking.budget_tokens must be >= 1024"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			account.Credentials["plan_type"] = "Pro"
+			account.Credentials["model_mapping"] = map[string]any{requested: requested, wireModel: wireModel}
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{
+				{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":{"message":%q}}`, tc.message)))},
+				{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(quotaExhaustedAntigravity429Body))},
+			}}
+			svc := newAntigravityCompatService(config.GatewayConfig{}, upstream)
+			repo := &stubAntigravityAccountRepo{}
+			svc.accountRepo = repo
+			body := []byte(`{"model":"gemini-4-argon","max_tokens":2048,"stream":true,"messages":[{"role":"user","content":"test"}],"output_config":{"effort":"high"},"thinking":{"type":"enabled","budget_tokens":1024}}`)
+			c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/messages", body)
+			result, err := svc.Forward(c.Request.Context(), c, account, body, true)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+			require.True(t, failover.ForceCacheBilling)
+			require.Nil(t, result)
+			require.False(t, c.Writer.Written())
+			require.Len(t, upstream.requestBodies, 2)
+			for _, wire := range upstream.requestBodies {
+				require.Equal(t, wireModel, gjson.GetBytes(wire, "model").String())
+			}
+			require.Len(t, repo.modelRateLimitCalls, 2)
+			require.Equal(t, wireModel, repo.modelRateLimitCalls[0].modelKey)
+			require.Equal(t, antigravityArgonModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+		})
+	}
+}
+
+func TestAntigravityNativeGeminiQuotaExhaustedUsesWireModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const requested = "gemini-4-argon"
+	const wireModel = "gemini-4-argon-high"
+	for _, tc := range []struct {
+		name           string
+		signatureRetry bool
+	}{
+		{name: "initial"},
+		{name: "signature_repair", signatureRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			account.Credentials["plan_type"] = "Pro"
+			account.Credentials["model_mapping"] = map[string]any{requested: requested, wireModel: wireModel}
+			var responses []*http.Response
+			if tc.signatureRetry {
+				responses = append(responses, &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Body:       io.NopCloser(strings.NewReader(`{"response":{"error":{"message":"Corrupted thought signature."}}}`)),
+				})
+			}
+			responses = append(responses, &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(strings.NewReader(quotaExhaustedAntigravity429Body)),
+			})
+			upstream := &queuedHTTPUpstreamStub{responses: responses}
+			svc := newAntigravityCompatService(config.GatewayConfig{}, upstream)
+			repo := &stubAntigravityAccountRepo{}
+			svc.accountRepo = repo
+			body := []byte(`{"contents":[{"role":"model","parts":[{"text":"thinking","thought":true,"thoughtSignature":"stale-signature"}]},{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"high"}}}`)
+			c, _ := newAntigravityCompatContext(http.MethodPost, "/v1beta/models/"+requested+":streamGenerateContent", body)
+			require.Equal(t, requested, resolveFinalAntigravityModelKey(c.Request.Context(), account, requested))
+			result, err := svc.ForwardGemini(c.Request.Context(), c, account, requested, "streamGenerateContent", true, body, true)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+			require.True(t, failover.ForceCacheBilling)
+			require.Nil(t, result)
+			require.False(t, c.Writer.Written())
+			require.Len(t, upstream.requestBodies, len(responses))
+			for _, wire := range upstream.requestBodies {
+				require.Equal(t, wireModel, gjson.GetBytes(wire, "model").String())
+			}
+			require.Len(t, repo.modelRateLimitCalls, 2)
+			require.Equal(t, wireModel, repo.modelRateLimitCalls[0].modelKey)
+			require.Equal(t, antigravityArgonModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+			require.Empty(t, repo.rateCalls)
+		})
+	}
+}
+
+func TestAntigravityCompatOmitIncludeThoughtsPreservesThinkingVariants(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, route := range []struct {
+		path    string
+		request string
+	}{
+		{"/v1/responses", `{"model":%q,"stream":true,"input":"test","reasoning":{"effort":%q}}`},
+		{"/v1/chat/completions", `{"model":%q,"stream":true,"messages":[{"role":"user","content":"test"}],"reasoning_effort":%q}`},
+	} {
+		for _, tc := range []struct {
+			name, model, effort, wireModel, thinkingLevel string
+		}{
+			{"explicit", "gemini-4-argon-high", "low", "gemini-4-argon-high", ""},
+			{"max", "gemini-4-neon", "max", "gemini-4-neon-xhigh", ""},
+			{"bare-carbon", "gemini-4-carbon", "medium", "gemini-4-carbon", "medium"},
+			{"tiered", "gemini-3.8-flash", "low", "gemini-3.8-flash-tiered", ""},
+		} {
+			for _, omit := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/omit=%t", strings.TrimPrefix(route.path, "/v1/"), tc.name, omit), func(t *testing.T) {
+					account := newAntigravityCompatAccount(AccountTypeOAuth)
+					mapping := map[string]any{tc.model: tc.model, tc.wireModel: tc.wireModel}
+					if tc.name == "tiered" {
+						// Built-in Flash passthroughs add -low; an explicit alias exercises -tiered.
+						mapping[tc.model] = tc.wireModel
+					}
+					account.Credentials["model_mapping"] = mapping
+					upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+					svc := newAntigravityCompatService(config.GatewayConfig{AntigravityGeminiOmitIncludeThoughts: omit}, upstream)
+					body := []byte(fmt.Sprintf(route.request, tc.model, tc.effort))
+					c, _ := newAntigravityCompatContext(http.MethodPost, route.path, body)
+					forward := svc.ForwardAsResponses
+					if route.path == "/v1/chat/completions" {
+						forward = svc.ForwardAsChatCompletions
+					}
+					result, err := forward(c.Request.Context(), c, account, body, nil)
+					require.NoError(t, err)
+					require.Equal(t, tc.model, result.Model)
+					require.Equal(t, tc.wireModel, result.UpstreamModel)
+					require.Len(t, upstream.requestBodies, 1)
+					wire := gjson.ParseBytes(upstream.requestBodies[0])
+					require.Equal(t, tc.wireModel, wire.Get("model").String())
+					cfg := wire.Get("request.generationConfig.thinkingConfig")
+					require.False(t, cfg.Get("thinkingBudget").Exists())
+					require.Equal(t, tc.thinkingLevel != "", cfg.Get("thinkingLevel").Exists())
+					require.Equal(t, tc.thinkingLevel, cfg.Get("thinkingLevel").String())
+					if omit {
+						require.False(t, cfg.Get("includeThoughts").Exists())
+					} else {
+						require.Equal(t, gjson.True, cfg.Get("includeThoughts").Type)
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestAntigravityCompatHeaderWaitExceedingPreContentLimitDoesNotAbortStream(t *testing.T) {
@@ -1572,7 +1851,8 @@ func TestAntigravityReasoningVariantsAcrossProtocols(t *testing.T) {
 	check := func(t *testing.T, route route, model, effort, thinking, want string) {
 		t.Helper()
 		account := newAntigravityCompatAccount(AccountTypeOAuth)
-		mapping := account.Credentials["model_mapping"].(map[string]any)
+		mapping, ok := account.Credentials["model_mapping"].(map[string]any)
+		require.True(t, ok)
 		for _, base := range []string{"gemini-3.8-flash", "gemini-4-argon", "gemini-4-neon"} {
 			mapping[base] = base
 			for _, level := range []string{"low", "medium", "high"} {

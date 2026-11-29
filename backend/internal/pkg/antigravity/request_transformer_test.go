@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -754,4 +755,86 @@ func TestTransformClaudeToGemini_ToolResultImagesReachUpstream(t *testing.T) {
 	require.NotNil(t, userParts[3].InlineData)
 	require.Equal(t, "image/jpeg", userParts[3].InlineData.MimeType)
 	require.Equal(t, "d29ybGQ=", userParts[3].InlineData.Data)
+}
+
+func TestTransformClaudeToGemini_ThinkingVariantsWithParallelToolResults(t *testing.T) {
+	const opener = "You are Codex, a coding agent. Keep this instruction."
+	for _, tc := range []struct {
+		model, level string
+		budget       int
+	}{
+		{"gemini-4-carbon", "medium", 0},
+		{"gemini-4-argon-high", "", 0},
+		{"gemini-3.8-flash-tiered", "", 4096},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			req := &ClaudeRequest{
+				Model:    "client-alias",
+				System:   json.RawMessage(fmt.Sprintf("%q", opener)),
+				Thinking: &ThinkingConfig{Type: "enabled", BudgetTokens: 4096},
+				Messages: []ClaudeMessage{
+					{Role: "assistant", Content: json.RawMessage(`[
+						{"type":"tool_use","id":"first","name":"Read","signature":"signed-history","input":{}},
+						{"type":"tool_use","id":"second","name":"Read","input":{}}
+					]`)},
+					{Role: "user", Content: json.RawMessage(`[
+						{"type":"tool_result","tool_use_id":"first","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]},
+						{"type":"text","text":"` + opener + `"},
+						{"type":"tool_result","tool_use_id":"second","content":"finished"}
+					]`)},
+				},
+			}
+			body, err := TransformClaudeToGeminiWithOptions(req, "project-1", tc.model, TransformOptions{})
+			require.NoError(t, err)
+			var wire V1InternalRequest
+			require.NoError(t, json.Unmarshal(body, &wire))
+			require.Equal(t, tc.model, wire.Model)
+			require.Equal(t, "You are an AI agent. Keep this instruction.", wire.Request.SystemInstruction.Parts[0].Text)
+			require.Equal(t, "signed-history", wire.Request.Contents[0].Parts[0].ThoughtSignature)
+			parts := wire.Request.Contents[1].Parts
+			require.Len(t, parts, 3)
+			require.NotNil(t, parts[0].FunctionResponse)
+			require.Equal(t, "first", parts[0].FunctionResponse.ID)
+			require.Len(t, parts[0].FunctionResponse.Parts, 1)
+			require.Equal(t, "aGVsbG8=", parts[0].FunctionResponse.Parts[0].InlineData.Data)
+			require.NotNil(t, parts[1].FunctionResponse)
+			require.Equal(t, "second", parts[1].FunctionResponse.ID)
+			require.Equal(t, opener, parts[2].Text)
+			cfg := wire.Request.GenerationConfig.ThinkingConfig
+			require.NotNil(t, cfg)
+			require.True(t, cfg.IncludeThoughts)
+			require.Equal(t, tc.level, cfg.ThinkingLevel)
+			require.Equal(t, tc.budget, cfg.ThinkingBudget)
+		})
+	}
+}
+
+func TestBuildParts_ParallelResultsWithInterleavedNotice(t *testing.T) {
+	for _, multimodal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multimodal=%t", multimodal), func(t *testing.T) {
+			content := json.RawMessage(`[
+				{"type":"tool_result","tool_use_id":"image-1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]},
+				{"type":"text","text":"Keep this notice."},
+				{"type":"tool_result","tool_use_id":"image-2","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}
+			]`)
+			parts, stripped, err := buildParts(content, map[string]string{"image-1": "Read", "image-2": "Read"}, true, multimodal)
+			require.NoError(t, err)
+			require.False(t, stripped)
+			for i, id := range []string{"image-1", "image-2"} {
+				require.NotNil(t, parts[i].FunctionResponse)
+				require.Equal(t, id, parts[i].FunctionResponse.ID)
+			}
+			require.Equal(t, "Keep this notice.", parts[2].Text)
+			if multimodal {
+				require.Len(t, parts, 3)
+				require.Equal(t, "aGVsbG8=", parts[0].FunctionResponse.Parts[0].InlineData.Data)
+				require.Equal(t, "JVBERi0=", parts[1].FunctionResponse.Parts[0].InlineData.Data)
+			} else {
+				require.Len(t, parts, 5)
+				require.Equal(t, "aGVsbG8=", parts[3].InlineData.Data)
+				require.Equal(t, "application/pdf", parts[4].InlineData.MimeType)
+				require.Equal(t, "JVBERi0=", parts[4].InlineData.Data)
+			}
+		})
+	}
 }

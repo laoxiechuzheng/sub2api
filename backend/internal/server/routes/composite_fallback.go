@@ -118,6 +118,10 @@ func compositeFallbackRetryable(c *gin.Context, base *http.Request, outcome comp
 	if service.IsOpsRequestScopedError(c) || (hasStreamErr && streamErr.RequestScoped) {
 		return false
 	}
+	if trace.ResponsesToolsUnsupported() {
+		// 仅显式模型链的 Responses 工具能力不匹配可按此路径回退；它不是上游错误。
+		return status == http.StatusBadRequest && !service.HasOpsUpstreamFailure(c)
+	}
 	if service.HasOpsUpstreamFailure(c) || service.IsOpsRoutingCapacityLimited(c) {
 		return true
 	}
@@ -161,7 +165,7 @@ func runCompositeRouteWithFallback(c *gin.Context, base *http.Request, routePath
 		routeID = decision.Route.ID
 	}
 	targets := compositeRouteTargets(decision)
-	if len(decision.AccountTargets) > 1 {
+	if len(targets) > 1 {
 		base = base.WithContext(service.WithCompositeAccountFallbackState(base.Context(), decision.GroupID))
 	}
 	// Classify before any handler rewrites the original request path or body.

@@ -32,12 +32,16 @@ const messages: Record<string, string> = {
   'admin.dashboard.day': 'Day',
   'admin.dashboard.hour': 'Hour',
   'admin.usage.failedToLoadUser': 'Failed to load user',
+  'admin.usage.user': 'User',
+  'admin.usage.username': 'Username',
 	'admin.usage.requestId': 'Request ID',
 	'admin.usage.upstreamRequestId': 'Upstream ID',
 	'usage.requestedModel': 'Requested model',
 	'usage.sentUpstreamModel': 'Sent upstream model',
 	'usage.upstreamResponseModel': 'Upstream response model',
 	'usage.upstreamModelMismatch': 'Upstream model mismatch',
+  'usage.compositeRouteColumn': 'Composite route',
+  'usage.compositeRouteCompaction': 'Compaction route',
 	'common.yes': 'Yes',
 	'common.no': 'No',
 }
@@ -609,6 +613,46 @@ describe('admin UsageView request ID column visibility', () => {
       expect.arrayContaining([expect.objectContaining({ key: 'upstream_request_id', label: 'Upstream ID' })]),
     )
   })
+
+  it('shows username column by default and allows hiding it from column settings', async () => {
+    const wrapper = mount(UsageView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          UsageStatsCards: true,
+          UsageFilters: UsageFiltersStub,
+          UsageTable: UsageTableStub,
+          UsageExportProgress: true,
+          UsageCleanupDialog: true,
+          UserBalanceHistoryModal: true,
+          AuditLogModal: true,
+          Pagination: true,
+          Select: true,
+          DateRangePicker: true,
+          Icon: true,
+          TokenUsageTrend: true,
+          ModelDistributionChart: true,
+          GroupDistributionChart: true,
+          EndpointDistributionChart: true,
+          UserTokenRanking: true,
+        },
+      },
+    })
+    await wrapper.vm.$nextTick()
+
+    const usageTable = wrapper.findComponent(UsageTableStub)
+    expect(usageTable.props('columns')).toEqual(
+      expect.arrayContaining([expect.objectContaining({ key: 'username', label: 'Username' })]),
+    )
+
+    await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
+    const usernameToggle = wrapper.get('[data-testid="usage-column-toggle-username"]')
+    await usernameToggle.trigger('click')
+
+    expect(usageTable.props('columns')).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ key: 'username' })]),
+    )
+  })
 })
 
 describe('admin UsageView handleUserClick', () => {
@@ -789,6 +833,16 @@ describe('admin UsageView model audit export', () => {
 			items: [{
 				id: 1,
 				created_at: '2026-08-04T00:00:00Z',
+				user: { id: 7, email: 'alice@test.com', username: '  Alice  ' },
+				api_key: { name: 'Test key' },
+				account: { name: 'Test account' },
+				group: { name: 'Test group' },
+				composite_route_id: 12,
+				composite_route_kind: 'compaction',
+				composite_fallback_chain: 'primary (429) → backup',
+				total_cost: 0.1,
+				reasoning_effort: 'high',
+				upstream_reasoning_effort: 'medium',
 				model: 'gpt-5.6-sol',
 				upstream_model: 'gpt-5.5',
 				upstream_response_model: 'gpt-5.4',
@@ -833,15 +887,20 @@ describe('admin UsageView model audit export', () => {
 			expect.anything()
 		)
 
-		const headers = aoaToSheet.mock.calls[0][0][0]
-		expect(headers.slice(4, 8)).toEqual([
-			'Requested model',
-			'Sent upstream model',
-			'Upstream response model',
-			'Upstream model mismatch',
-		])
-		const row = sheetAddAoa.mock.calls[0][1][0]
-		expect(row.slice(4, 8)).toEqual(['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes'])
-		expect(saveAs).toHaveBeenCalledTimes(1)
+    const headers = aoaToSheet.mock.calls[0][0][0]
+    const row = sheetAddAoa.mock.calls[0][1][0]
+    expect(headers.slice(0, 13)).toEqual([
+      'usage.time', 'User', 'Username', 'usage.apiKeyFilter', 'admin.usage.account',
+      'Requested model', 'Sent upstream model', 'Upstream response model', 'Upstream model mismatch',
+      'usage.requestedReasoningEffort', 'usage.reasoningEffort', 'admin.usage.group', 'Composite route',
+    ])
+    expect(row.slice(0, 13)).toEqual([
+      '2026-08-04T00:00:00Z', 'alice@test.com', 'Alice', 'Test key', 'Test account',
+      'gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes', 'high', 'medium', 'Test group',
+      '#12 Compaction route · primary (429) → backup',
+    ])
+    expect(row).toHaveLength(headers.length)
+    expect(saveAs).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
 	})
 })

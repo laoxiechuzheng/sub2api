@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/stretchr/testify/require"
 )
 
 type accountUsageCodexProbeRepo struct {
@@ -246,6 +249,105 @@ func TestAccountUsageService_AddWindowStatsKeepsKiroCredits(t *testing.T) {
 		}
 	} else {
 		t.Fatal("expected cached window stats")
+	}
+}
+
+type kiroTodayStatsRepoStub struct {
+	usageLogWindowBatchRepoStub
+	upstreamCounts map[int64]int64
+	upstreamErr    error
+	upstreamCalls  [][]int64
+}
+
+func (r *kiroTodayStatsRepoStub) GetAccountTodayStats(_ context.Context, accountID int64) (*usagestats.AccountStats, error) {
+	return r.singleResult[accountID], nil
+}
+
+func (r *kiroTodayStatsRepoStub) GetAccountUpstreamErrorCountsBatch(_ context.Context, accountIDs []int64, _ time.Time) (map[int64]int64, error) {
+	r.upstreamCalls = append(r.upstreamCalls, append([]int64(nil), accountIDs...))
+	return r.upstreamCounts, r.upstreamErr
+}
+
+func (r *kiroTodayStatsRepoStub) GetAccountDailyUpstreamErrorCounts(context.Context, int64, time.Time, time.Time) (map[string]int64, error) {
+	return nil, errors.New("today stats must not query daily history")
+}
+
+func TestAccountUsageService_KiroTodayStatsPreserveCreditsAndUpstreamErrors(t *testing.T) {
+	t.Parallel()
+
+	account := Account{ID: 123, Platform: PlatformKiro, Type: AccountTypeOAuth}
+	const credits = 0.17
+	positive, zero := int64(4), int64(0)
+	for _, tc := range []struct {
+		name       string
+		monitoring opsMonitoringStatusReader
+		count      int64
+		queryErr   error
+		wantErrors *int64
+	}{
+		{name: "positive", monitoring: opsMonitoringStatusStub(true), count: positive, wantErrors: &positive},
+		{name: "zero", monitoring: opsMonitoringStatusStub(true), wantErrors: &zero},
+		{name: "disabled", monitoring: opsMonitoringStatusStub(false), count: positive},
+		{name: "unwired", count: positive},
+		{name: "query failure", monitoring: opsMonitoringStatusStub(true), count: positive, queryErr: errors.New("ops unavailable")},
+	} {
+		for _, mode := range []string{"single", "batch", "batch fallback"} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				stats := map[int64]*usagestats.AccountStats{account.ID: {Requests: 3, KiroCredits: credits}}
+				repo := &kiroTodayStatsRepoStub{
+					usageLogWindowBatchRepoStub: usageLogWindowBatchRepoStub{batchResult: stats, singleResult: stats},
+					upstreamCounts:              map[int64]int64{account.ID: tc.count},
+					upstreamErr:                 tc.queryErr,
+				}
+				if mode == "batch fallback" {
+					repo.batchErr = errors.New("batch usage unavailable")
+				}
+				svc := &AccountUsageService{
+					accountRepo:   &stubOpenAIAccountRepo{accounts: []Account{account}},
+					usageLogRepo:  repo,
+					opsMonitoring: tc.monitoring,
+				}
+				ctx := context.Background()
+				var got *WindowStats
+				if mode == "single" {
+					result, err := svc.GetTodayStats(ctx, account.ID)
+					require.NoError(t, err)
+					got = result
+					require.Zero(t, repo.batchCalls.Load())
+				} else {
+					result, err := svc.GetTodayStatsBatch(ctx, []int64{account.ID, account.ID})
+					require.NoError(t, err)
+					got = result[account.ID]
+					require.Equal(t, int64(1), repo.batchCalls.Load())
+				}
+				if mode == "batch fallback" {
+					require.Equal(t, int64(1), repo.singleCalls.Load())
+				} else {
+					require.Zero(t, repo.singleCalls.Load())
+				}
+				if tc.monitoring != nil && tc.monitoring.IsMonitoringEnabled(ctx) {
+					require.Equal(t, [][]int64{{account.ID}}, repo.upstreamCalls)
+				} else {
+					require.Empty(t, repo.upstreamCalls)
+				}
+				require.NotNil(t, got)
+				require.Equal(t, int64(3), got.Requests)
+				require.Equal(t, credits, got.KiroCredits)
+				require.Equal(t, tc.wantErrors, got.UpstreamErrors)
+
+				raw, err := json.Marshal(got)
+				require.NoError(t, err)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(raw, &fields))
+				if tc.wantErrors == nil {
+					require.NotContains(t, fields, "upstream_errors")
+				} else {
+					var count *int64
+					require.NoError(t, json.Unmarshal(fields["upstream_errors"], &count))
+					require.Equal(t, tc.wantErrors, count)
+				}
+			})
+		}
 	}
 }
 

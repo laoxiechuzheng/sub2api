@@ -35,7 +35,7 @@ vi.mock('@/api/admin', () => ({
       batchRefresh: vi.fn(),
       toggleSchedulable: vi.fn()
     },
-    proxies: { getAll: getAllProxies },
+    proxies: { getAllWithCount: getAllProxies },
     groups: { getAll: getAllGroups }
   }
 }))
@@ -182,6 +182,8 @@ describe('admin AccountsView batched usage wiring', () => {
   it('批量托管只覆盖父页面支持批量的平台，Kiro 保留自身取数路径', async () => {
     const wrapper = mountView()
     await flushPromises()
+
+    expect(getAllProxies).toHaveBeenCalledTimes(1)
 
     // Anthropic OAuth 在 accountSupportsBatchUsage 名单内 → 交给批量
     expect(typeof capturedProps['101']?.requestBatchedUsage).toBe('function')

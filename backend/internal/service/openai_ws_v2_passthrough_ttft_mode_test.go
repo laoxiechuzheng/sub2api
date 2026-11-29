@@ -64,16 +64,19 @@ func openAIWSTTFTModeHTTPExpectedMs(t *testing.T, events []openAIWSTTFTModeTestE
 func TestOpenAIWSPassthroughFirstTokenFollowsTTFTMode(t *testing.T) {
 	for _, mode := range []string{OpenAITTFTModeSemantic, OpenAITTFTModeVisible} {
 		t.Run(mode, func(t *testing.T) {
-			runOpenAIWSPassthroughTTFTModeCase(t, mode)
+			for _, client := range []struct {
+				name  string
+				delay time.Duration
+			}{{"immediate", 0}, {"delayed", 75 * time.Millisecond}} {
+				t.Run(client.name, func(t *testing.T) {
+					runOpenAIWSPassthroughTTFTModeSession(t, mode, client.delay, false)
+				})
+			}
 		})
 	}
 }
 
-func runOpenAIWSPassthroughTTFTModeCase(t *testing.T, mode string) {
-	runOpenAIWSPassthroughTTFTModeSession(t, mode, false)
-}
-
-func runOpenAIWSPassthroughTTFTModeSession(t *testing.T, mode string, admissionBubble bool) {
+func runOpenAIWSPassthroughTTFTModeSession(t *testing.T, mode string, clientDelay time.Duration, admissionBubble bool) {
 	gin.SetMode(gin.TestMode)
 	gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{openAITTFTMode: mode, expiresAt: time.Now().Add(time.Minute).UnixNano()})
 	t.Cleanup(func() {
@@ -186,6 +189,9 @@ func runOpenAIWSPassthroughTTFTModeSession(t *testing.T, mode string, admissionB
 
 	request := []byte(`{"type":"response.create","model":"gpt-5.4","input":"hi"}`)
 	for i, turn := range turns {
+		if i > 0 && clientDelay > 0 {
+			time.Sleep(clientDelay)
+		}
 		createSentAt := time.Now()
 		selectedIndex := 3
 		selectedType := "response.output_item.added"
@@ -474,7 +480,7 @@ func (p openAIWSTTFTModePipeTransport) RoundTrip(r *http.Request) (*http.Respons
 
 func TestOpenAIWSPassthroughTTFTOriginIncludesAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		runOpenAIWSPassthroughTTFTModeSession(t, OpenAITTFTModeSemantic, true)
+		runOpenAIWSPassthroughTTFTModeSession(t, OpenAITTFTModeSemantic, 0, true)
 	})
 }
 

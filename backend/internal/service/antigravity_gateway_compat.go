@@ -234,6 +234,7 @@ func (s *AntigravityGatewayService) forwardAntigravityCompat(
 		accountRepo:     s.accountRepo,
 		handleError:     s.handleUpstreamError,
 		requestedModel:  request.originalModel,
+		mappedModel:     antigravityWireModel(call.geminiBody, call.billingModel),
 		isStickySession: false,
 		groupID:         0,
 		sessionHash:     "",
@@ -322,7 +323,11 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 			return nil, err
 		}
 		body = ensureGeminiFunctionCallThoughtSignatures(body)
-		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, claudeRequest != nil && claudeRequest.Stream)
+		includeThoughts := claudeRequest != nil && claudeRequest.Stream
+		if s.settingService != nil && s.settingService.cfg != nil && s.settingService.cfg.Gateway.AntigravityGeminiOmitIncludeThoughts {
+			includeThoughts = false
+		}
+		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, includeThoughts)
 		body, err = injectIdentityPatchToGeminiRequest(body)
 		if err != nil {
 			return nil, err
@@ -500,7 +505,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatHTTPError(
 ) error {
 	body := s.readUpstreamErrorBody(resp)
 	s.handleUpstreamErrorAfterRetryLoop(
-		ctx,
+		withAntigravityWireModel(ctx, antigravityWireModel(call.geminiBody, call.billingModel)),
 		c,
 		call.prefix,
 		account,

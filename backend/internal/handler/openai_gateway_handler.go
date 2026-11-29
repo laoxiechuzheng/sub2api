@@ -682,6 +682,16 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
+	// 只在耗尽纯本地的工具能力筛选时允许显式 Composite 回退。
+	// 一个已经走过上游的尝试不能被最后选中的 Chat-only 账号伪装成纯本地拒绝。
+	localToolsRejectionsOnly := true
+	finishResponsesFailover := func(failoverErr *service.UpstreamFailoverError) {
+		if localToolsRejectionsOnly && failoverErr != nil && failoverErr.Reason == service.OpenAIResponsesToolsUnsupportedReason &&
+			!service.IsResponseCommitted(c) && !service.HasOpsUpstreamFailure(c) && service.GetOpsCyberPolicy(c) == nil {
+			service.CompositeRouteTraceFromContext(c.Request.Context()).MarkResponsesToolsUnsupported()
+		}
+		h.handleFailoverExhausted(c, failoverErr, streamStarted)
+	}
 
 	// 生图意图的 /v1/responses 请求必须调度到确实支持 Responses API 的账号，否则
 	// 会在 forward 阶段被静默降级为无法生图的 Chat Completions 直转（#4417）。
@@ -764,7 +774,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			if lastFailoverErr != nil {
-				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+				finishResponsesFailover(lastFailoverErr)
 			} else {
 				h.handleFailoverExhaustedSimple(c, 502, streamStarted)
 			}
@@ -878,6 +888,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 			return forward(c.Request.Context(), c, account, attemptBody)
 		}()
+		var localToolsErr *service.UpstreamFailoverError
+		if result != nil || !errors.As(err, &localToolsErr) || localToolsErr.Reason != service.OpenAIResponsesToolsUnsupportedReason ||
+			service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
+			localToolsRejectionsOnly = false
+		}
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
 			return
 		}
@@ -1048,7 +1063,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
-						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						finishResponsesFailover(failoverErr)
 						return
 					}
 					switchCount++
@@ -1076,7 +1091,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					continue
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
-				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				// 兼容入口直接写出的 JSON 400（例如非法 effort）是最终请求错误。
+				// 不能再追加通用 502 SSE 标记，否则 Composite 会把它误当成可回退的 5xx。
+				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err) ||
+					(c.Writer.Status() == http.StatusBadRequest && c.Writer.Size() != writerSizeBeforeForward &&
+						strings.HasPrefix(strings.ToLower(c.Writer.Header().Get("Content-Type")), "application/json"))
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
 					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
@@ -3739,6 +3758,12 @@ func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error,
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
 	if failoverErr == nil {
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
+		return
+	}
+	if failoverErr.Reason == service.OpenAIResponsesToolsUnsupportedReason {
+		// No upstream request was sent for this local capability mismatch. Keep
+		// the original client error without attributing it to upstream health.
+		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
 		return
 	}
 	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)

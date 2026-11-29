@@ -813,7 +813,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
+	var messageStartReportedOutput bool
 	var firstVisibleOutputScanGuard atomic.Bool
+	var pendingCarryBytes int
+	var scanCarryBytes atomic.Int64
 	firstVisibleOutputScanGuard.Store(true)
 	scanner := bufio.NewScanner(resp.Body)
 	// 设置更大的buffer以处理长行
@@ -823,7 +826,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, anthropicFirstVisibleOutputScanLines(&firstVisibleOutputScanGuard)))
+	scanFirstVisibleLine := anthropicFirstVisibleOutputScanLines(&firstVisibleOutputScanGuard)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := scanFirstVisibleLine(data, atEOF)
+		if err == nil && firstVisibleOutputScanGuard.Load() {
+			limit := int64(anthropicFirstVisibleOutputMaxBytes) - scanCarryBytes.Load()
+			if int64(len(token)) > limit || (token == nil && int64(len(data)) > limit) {
+				return 0, nil, errAnthropicFirstVisibleOutputLimit
+			}
+		}
+		return advance, token, err
+	}))
 
 	type scanEvent struct {
 		line      string
@@ -931,37 +944,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		keepaliveTimer.Reset(keepaliveInterval)
 	}
 
-	// 仅发送一次错误事件，避免多次写入导致协议混乱（写失败时尽力通知客户端）。
-	// 事件格式遵循 Anthropic SSE 标准：{"type":"error","error":{"type":<reason>,"message":<message>}}
-	// 这样 Anthropic SDK / Claude Code 等客户端能按标准 error 类型解析，UI 能显示具体错误文案，
-	// 服务端 ExtractUpstreamErrorMessage 也能从透传的 body 中提取 message。
-	errorEventSent := false
-	sendErrorEvent := func(reason, message string) {
-		if errorEventSent {
-			return
-		}
-		errorEventSent = true
-		if message == "" {
-			message = reason
-		}
-		body, err := json.Marshal(map[string]any{
-			"type": "error",
-			"error": map[string]string{
-				"type":    reason,
-				"message": message,
-			},
-		})
-		if err != nil {
-			// json.Marshal 不可能在已知 string-only 输入上失败，保守 fallback
-			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
-		}
-		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
-		flusher.Flush()
-	}
-
 	needModelReplace := originalModel != mappedModel
 	clientModel := compositeClientModel(ctx, "")
 	clientDisconnected := false // 客户端断开标志，断开后继续读取上游以获取完整usage
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	sawTerminalEvent := false
 	var terminalDeadline time.Time
 	var terminalTimer *time.Timer
@@ -981,6 +967,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		terminalCh = terminalTimer.C
 	}
 	visibleOutput := &anthropicVisibleOutputTracker{}
+	outputCommitted := false
 	var stagedOutput bytes.Buffer
 	failBeforeVisibleOutput := func(reason, message string) (*streamingResult, error) {
 		body, _ := json.Marshal(map[string]any{
@@ -1004,6 +991,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					usage.InputTokens+usage.CacheReadInputTokens+usage.CacheCreationInputTokens),
 		}
 	}
+	preVisibleOverflow := func() (*streamingResult, error) {
+		return failBeforeVisibleOutput("first_visible_output_buffer_overflow", "Upstream SSE exceeded the 8 MiB first-visible-output buffer limit")
+	}
 	useNoopDeltaKeepalive := c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
 	noopDeltaKeepaliveBlockIndex := -1
 	noopDeltaKeepaliveDeltaType := ""
@@ -1011,11 +1001,21 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	pendingEventLines := make([]string, 0, 4)
 	pendingEventBytes := 0
 
-	processSSEEvent := func(lines []string) ([]string, string, *sseUsagePatch, error) {
-		if len(lines) == 0 {
-			return nil, "", nil, nil
+	type sseFrame struct {
+		prefix   string // data 前缀；没有 data 时为整个 SSE block
+		data     string
+		decoded  map[string]any
+		terminal bool
+	}
+	dataPrefix := func(eventName string) string {
+		if eventName == "" {
+			return "data: "
 		}
+		return "event: " + eventName + "\ndata: "
+	}
 
+	// 用量、模型和终态都来自原始事件，不能按还原后输出的帧数计算。
+	processSSEEvent := func(lines []string) (sseFrame, error) {
 		eventName := ""
 		dataLine := ""
 		for _, line := range lines {
@@ -1030,64 +1030,50 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		if eventName == "error" {
-			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
+			return sseFrame{}, &sseStreamErrorEventError{RawData: dataLine}
 		}
-
 		if dataLine == "" {
-			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
+			return sseFrame{prefix: strings.Join(lines, "\n") + "\n\n"}, nil
 		}
 
+		frame := sseFrame{prefix: dataPrefix(eventName), data: dataLine}
 		if dataLine == "[DONE]" {
-			markTerminal()
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
-			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, nil, nil
+			frame.terminal = true
+			return frame, nil
 		}
 
-		dataLineBytes := []byte(dataLine)
-		if visibleOutput.visible && !sseEventNeedsJSONParse(eventName, dataLineBytes, useNoopDeltaKeepalive, needModelReplace) {
-			// Once client-visible output has committed the attempt, content events
-			// no longer need the visibility tracker. Before that point, named events
-			// must take the same observation path as data-only events.
+		dataLineBytes := streamEventBytes(dataLine)
+		if (outputCommitted || clientDisconnected) && !sseEventNeedsJSONParse(eventName, dataLineBytes, useNoopDeltaKeepalive, needModelReplace) {
+			// 普通内容帧无需整段解码。仅合法的 message_stop JSON 进入固定尾窗。
 			if bytes.Contains(dataLineBytes, sseModelFieldBytes) {
 				observer.ObserveAnthropic(dataLineBytes)
 			}
-			// Match the decoded path: only a valid message_stop payload starts
-			// the immutable usage tail; the event header alone is not terminal.
-			if gjson.GetBytes(dataLineBytes, "type").String() == "message_stop" && gjson.ValidBytes(dataLineBytes) {
-				markTerminal()
+			switch gjson.GetBytes(dataLineBytes, "type").String() {
+			case "message_stop":
+				frame.terminal = gjson.ValidBytes(dataLineBytes)
+			case "error":
+				if gjson.ValidBytes(dataLineBytes) {
+					return sseFrame{}, &sseStreamErrorEventError{RawData: dataLine}
+				}
 			}
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
-			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, nil, nil
+			return frame, nil
 		}
 
 		var event map[string]any
 		if err := json.Unmarshal(dataLineBytes, &event); err != nil {
-			// JSON 解析失败，直接透传原始数据
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
-			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, nil, nil
+			return frame, nil // 原样透传无法解码的 data。
 		}
 
 		eventType, _ := event["type"].(string)
-		observer.ObserveAnthropic([]byte(dataLine))
+		observer.ObserveAnthropic(dataLineBytes)
 		if eventType == "error" {
-			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
+			return sseFrame{}, &sseStreamErrorEventError{RawData: dataLine}
 		}
-		visibleOutput.observe(event)
 		if eventName == "" {
-			eventName = eventType
+			frame.prefix = dataPrefix(eventType)
 		}
+		frame.decoded = event
+		frame.terminal = eventType == "message_stop"
 		eventChanged := false
 
 		if useNoopDeltaKeepalive {
@@ -1173,7 +1159,13 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		usagePatch := s.extractSSEUsagePatch(event)
+		if patch := s.extractSSEUsagePatch(event); patch != nil {
+			if eventType == "message_start" && patch.hasOutputTokens {
+				// 只有起始事件明确报告的正输出才阻止未见正文的提前断流换号。
+				messageStartReportedOutput = true
+			}
+			mergeSSEUsagePatch(usage, patch)
+		}
 		if eventType == "message_delta" {
 			if usageObj, ok := event["usage"].(map[string]any); ok {
 				if raw, exists := usageObj["_sub2api_kiro_credits"]; exists {
@@ -1186,112 +1178,244 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				}
 			}
 		}
-		// 仅已解析的 message_stop 或上方的 [DONE] 启动尾窗口。
-		// 不能单凭 event 名称把带错误 type 的事件误当成终态。
-		if eventType == "message_stop" {
-			markTerminal()
-		}
-		if !eventChanged {
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
+		if eventChanged {
+			if newData, err := json.Marshal(event); err == nil {
+				frame.data = string(newData)
 			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, usagePatch, nil
 		}
+		return frame, nil
+	}
 
-		newData, err := json.Marshal(event)
-		if err != nil {
-			// 序列化失败，直接透传原始数据
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
+	markDisconnected := func() {
+		clientDisconnected = true
+		logger.LegacyPrintf("service.gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
+		// 不 break：客户端断开后仍需继续合并本事件及后续事件的 usage，
+		// 否则会漏计当前事件携带的 usage 导致少计费。后续写入由
+		// clientDisconnected 守卫跳过。
+	}
+
+	// 所有恢复帧（包括 carry）走同一条输出路径。未改写的 JSON 保留原始字节，
+	// 改写后的 JSON 分段写，不重建整块 SSE。只有真正可见的帧可释放前导。
+	emitFrame := func(prefix string, payload []byte, decoded map[string]any, rewritten bool) bool {
+		if clientDisconnected {
+			return true
+		}
+		suffix := ""
+		if payload == nil {
+			prefix = reverseToolNamesIfPresentString(c, prefix)
+		} else {
+			suffix = "\n\n"
+			payload = reverseToolNamesIfPresent(c, payload)
+		}
+		if !outputCommitted {
+			if payload != nil {
+				if decoded != nil || json.Unmarshal(payload, &decoded) == nil {
+					visibleOutput.observe(decoded)
+				}
 			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, usagePatch, nil
-		}
+			if !visibleOutput.visible {
+				if len(prefix)+len(payload)+len(suffix) > anthropicFirstVisibleOutputMaxBytes-stagedOutput.Len()-pendingCarryBytes {
+					return false
+				}
+				// bytes.Buffer writes always return a nil error.
+				_, _ = stagedOutput.WriteString(prefix)
+				_, _ = stagedOutput.Write(payload)
+				_, _ = stagedOutput.WriteString(suffix)
+				return true
+			}
 
-		block := ""
-		if eventName != "" {
-			block = "event: " + eventName + "\n"
+			outputCommitted = true
+			firstVisibleOutputScanGuard.Store(false)
+			applyStreamHeaders(true)
+			ms := int(time.Since(startTime).Milliseconds())
+			firstTokenMs = &ms
+			if account != nil && account.IsKiro() {
+				defaultKiroEmptyReplyTracker.recordSuccess(account.ID)
+			}
+			if stagedOutput.Len() > 0 {
+				_, err := w.Write(stagedOutput.Bytes())
+				stagedOutput = bytes.Buffer{}
+				if err != nil {
+					markDisconnected()
+					return true
+				}
+			}
 		}
-		block += "data: " + string(newData) + "\n\n"
-		return []string{block}, string(newData), usagePatch, nil
+		if !rewritten || payload == nil {
+			// 普通帧维持原先的 Write 调用，保留下游包装器的帧边界与写失败检测。
+			block := prefix + openAIWSPayloadStringView(payload) + suffix
+			if _, err := w.Write(streamEventBytes(block)); err != nil {
+				markDisconnected()
+				return true
+			}
+		} else {
+			if _, err := w.Write(streamEventBytes(prefix)); err != nil {
+				markDisconnected()
+				return true
+			}
+			if _, err := w.Write(payload); err != nil {
+				markDisconnected()
+				return true
+			}
+			if _, err := w.Write(streamEventBytes(suffix)); err != nil {
+				markDisconnected()
+				return true
+			}
+		}
+		flusher.Flush()
+		lastDataAt = time.Now()
+		resetKeepaliveTimer()
+		return true
+	}
+
+	const carryPrefix = "event: content_block_delta\ndata: "
+	flushCarry := func(beforeCleanTerminal bool) bool {
+		if clientDisconnected || (!outputCommitted && !beforeCleanTerminal) || toolNameRestorer == nil || len(toolNameRestorer.carry) == 0 {
+			return true
+		}
+		// 合法终态可先交付因匹配分片而暂扣的真实文本。其它退出路径只补发已提交的流。
+		pendingCarryBytes = 0
+		for _, restored := range toolNameRestorer.flush() {
+			if !emitFrame(carryPrefix, restored, nil, true) {
+				return false
+			}
+		}
+		return true
+	}
+
+	emitRestored := func(frame sseFrame) bool {
+		if clientDisconnected {
+			return true // 下游断开后只保留原始事件解析和 usage 尾排。
+		}
+		if frame.data == "" {
+			return emitFrame(frame.prefix, nil, nil, false)
+		}
+		payload := streamEventBytes(frame.data)
+		if toolNameRestorer == nil || (!outputCommitted && frame.decoded == nil) {
+			return emitFrame(frame.prefix, payload, frame.decoded, false)
+		}
+		var restored [2][]byte
+		var n int
+		if outputCommitted {
+			n = toolNameRestorer.restoreInto(payload, &restored)
+		} else {
+			// restoreInto 至多修改本事件的 index；不要每帧扫描所有留尾的 index。
+			idx := int(gjson.Get(frame.data, "index").Int())
+			before := len(toolNameRestorer.carry[idx].text)
+			n = toolNameRestorer.restoreInto(payload, &restored)
+			pendingCarryBytes += len(toolNameRestorer.carry[idx].text) - before
+			if pendingCarryBytes > anthropicFirstVisibleOutputMaxBytes-stagedOutput.Len() {
+				return false
+			}
+		}
+		for i, event := range restored[:n] {
+			prefix := frame.prefix
+			var decoded map[string]any
+			unchanged := len(event) == len(payload) && len(event) > 0 && &event[0] == &payload[0]
+			if i == 0 && n == 2 {
+				prefix = carryPrefix // 合成 delta 不能继承原事件（例如 block_stop）的 event 名。
+			} else if unchanged {
+				decoded = frame.decoded
+			}
+			if !emitFrame(prefix, event, decoded, !unchanged) {
+				return false
+			}
+		}
+		return true
+	}
+
+	result := func() *streamingResult {
+		return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}
+	}
+	finishTerminal := func() (*streamingResult, error) {
+		flushCarry(false)
+		if !outputCommitted && !clientDisconnected {
+			return failBeforeVisibleOutput("empty_visible_output", "Upstream stream ended without client-visible output")
+		}
+		return result(), nil
+	}
+	// 终止帧自己负责完整的 Anthropic SSE 错误，防止 handler 又补一帧。
+	sendErrorEvent := func(reason, message string) {
+		if clientDisconnected || (c.Request != nil && c.Request.Context().Err() != nil) {
+			return
+		}
+		MarkResponseCommitted(c)
+		MarkOpsStreamError(c, reason, message, http.StatusBadGateway)
+		body, _ := json.Marshal(map[string]any{
+			"type": "error", "error": map[string]string{"type": reason, "message": message},
+		})
+		if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", body); err != nil {
+			markDisconnected()
+			return
+		}
+		flusher.Flush()
+	}
+	finishReportedOutputError := func(reason, message string, err error) (*streamingResult, error) {
+		// 未提交的前导和 carry 不能随错误泄漏；若心跳已提交 HTTP，只补一帧终止错误。
+		flushCarry(false)
+		if gatewaySSEStarted(c) {
+			sendErrorEvent(reason, message)
+		}
+		return result(), err
 	}
 
 	for {
 		// 队列持续 ready 时 select 可能一直处理 ping；绝对期限必须优先检查。
 		if sawTerminalEvent && !time.Now().Before(terminalDeadline) {
-			if !visibleOutput.visible && !clientDisconnected {
-				return failBeforeVisibleOutput("empty_visible_output", "Upstream stream ended without client-visible output")
-			}
-			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+			return finishTerminal()
 		}
 		select {
 		case ev, ok := <-events:
-			if ok {
-				queueBudget.release(len(ev.line))
-			}
 			if !ok {
-				if !visibleOutput.visible && !clientDisconnected {
+				if sawTerminalEvent {
+					return finishTerminal()
+				}
+				if !outputCommitted && !clientDisconnected {
+					if messageStartReportedOutput {
+						return finishReportedOutputError("stream_read_error", "upstream stream ended without a terminal event", fmt.Errorf("stream usage incomplete: missing terminal event"))
+					}
 					return failBeforeVisibleOutput("empty_visible_output", "Upstream stream ended without client-visible output")
 				}
-				// 上游完成，返回结果
-				if !sawTerminalEvent {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
-				}
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+				flushCarry(false)
+				return result(), fmt.Errorf("stream usage incomplete: missing terminal event")
 			}
+			queueBudget.release(len(ev.line))
 			if ev.err != nil {
-				if !visibleOutput.visible && !clientDisconnected &&
-					(errors.Is(ev.err, errAnthropicFirstVisibleOutputLimit) || errors.Is(ev.err, bufio.ErrTooLong)) {
-					return failBeforeVisibleOutput("first_visible_output_buffer_overflow", "Upstream SSE exceeded the 8 MiB first-visible-output buffer limit")
-				}
-				if !visibleOutput.visible && !clientDisconnected &&
-					!errors.Is(ev.err, context.Canceled) && !errors.Is(ev.err, context.DeadlineExceeded) {
-					return failBeforeVisibleOutput("upstream_disconnected", "upstream stream disconnected: "+sanitizeStreamError(ev.err))
-				}
 				if sawTerminalEvent {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+					return finishTerminal()
 				}
-				// 检测 context 取消（客户端断开会导致 context 取消，进而影响上游读取）
+				if !outputCommitted && !clientDisconnected &&
+					(errors.Is(ev.err, errAnthropicFirstVisibleOutputLimit) || errors.Is(ev.err, bufio.ErrTooLong)) {
+					return preVisibleOverflow()
+				}
+				// 断流根因发给客户端前去除内部网络地址。
+				disconnectMsg := "upstream stream disconnected: " + sanitizeStreamError(ev.err)
+				if !outputCommitted && !clientDisconnected && messageStartReportedOutput {
+					if c.Request != nil && c.Request.Context().Err() != nil {
+						clientDisconnected = true
+					}
+					return finishReportedOutputError("stream_read_error", disconnectMsg, fmt.Errorf("stream read error: %w", ev.err))
+				}
+				// 取消不允许再写下游；仍保留已观测的用量。
 				if errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete: %w", ev.err)
+					clientDisconnected = true
+					flushCarry(false)
+					return result(), fmt.Errorf("stream usage incomplete: %w", ev.err)
 				}
-				// 客户端已通过写入失败检测到断开，上游也出错了，返回已收集的 usage
 				if clientDisconnected {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after disconnect: %w", ev.err)
+					return result(), fmt.Errorf("stream usage incomplete after disconnect: %w", ev.err)
 				}
-				// 客户端未断开，正常的错误处理
+				if !outputCommitted {
+					return failBeforeVisibleOutput("upstream_disconnected", disconnectMsg)
+				}
+				flushCarry(false)
 				if errors.Is(ev.err, bufio.ErrTooLong) {
 					logger.LegacyPrintf("service.gateway", "SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, ev.err)
 					sendErrorEvent("response_too_large", fmt.Sprintf("upstream SSE line exceeded %d bytes", maxLineSize))
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, ev.err
-				}
-				// 上游中途读错误（unexpected EOF / connection reset 等，常见于 HTTP/2 GOAWAY）：
-				// 若尚未向客户端写过任何字节，包成 UpstreamFailoverError 让 handler 层走 failover/重试。
-				// 已经开始写流时 SSE 协议无 resume，只能透传错误事件给客户端。
-				// 注意:面向客户端的 disconnectMsg 必须用 sanitizeStreamError 剥离地址,
-				// 默认 *net.OpError 的 Error() 会泄露内部 IP/端口和上游地址。完整 ev.err
-				// 仅在下方 LegacyPrintf 内部日志中保留供运维诊断。
-				disconnectMsg := "upstream stream disconnected: " + sanitizeStreamError(ev.err)
-				if !c.Writer.Written() {
-					logger.LegacyPrintf("service.gateway", "Upstream stream read error before any client output (account=%d), failing over: %v", account.ID, ev.err)
-					body, _ := json.Marshal(map[string]any{
-						"type": "error",
-						"error": map[string]string{
-							"type":    "upstream_disconnected",
-							"message": disconnectMsg,
-						},
-					})
-					return nil, &UpstreamFailoverError{
-						StatusCode:             http.StatusBadGateway,
-						ResponseBody:           body,
-						RetryableOnSameAccount: true,
-					}
+					return result(), ev.err
 				}
 				sendErrorEvent("stream_read_error", disconnectMsg)
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err)
+				return result(), fmt.Errorf("stream read error: %w", ev.err)
 			}
 			line := ev.line
 			trimmed := strings.TrimSpace(line)
@@ -1304,76 +1428,47 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					continue
 				}
 
-				outputBlocks, _, usagePatch, err := processSSEEvent(pendingEventLines)
+				frame, err := processSSEEvent(pendingEventLines)
 				clear(pendingEventLines)
 				pendingEventLines = pendingEventLines[:0]
 				pendingEventBytes = 0
 				if err != nil {
 					var streamErr *sseStreamErrorEventError
 					if errors.As(err, &streamErr) {
-						streamErr.SafeToFailoverAfterWrite = !visibleOutput.visible && !clientDisconnected
+						streamErr.SafeToFailoverAfterWrite = !outputCommitted && !clientDisconnected
 					}
 					if clientDisconnected {
-						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
+						return result(), nil
 					}
+					flushCarry(false)
 					return nil, err
 				}
 
-				if usagePatch != nil {
-					mergeSSEUsagePatch(usage, usagePatch)
-				}
-				if firstTokenMs == nil && visibleOutput.visible {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
-					if account != nil && account.IsKiro() {
-						defaultKiroEmptyReplyTracker.recordSuccess(account.ID)
+				if frame.terminal {
+					markTerminal()
+					if !flushCarry(true) {
+						return preVisibleOverflow()
 					}
 				}
-				for _, block := range outputBlocks {
-					if clientDisconnected {
-						continue // 下游断开后仍解析后续事件，收集最终 usage。
-					}
-					if !visibleOutput.visible {
-						if len(block) > anthropicFirstVisibleOutputMaxBytes-stagedOutput.Len() {
-							return failBeforeVisibleOutput("first_visible_output_buffer_overflow", "Upstream SSE exceeded the 8 MiB first-visible-output buffer limit")
-						}
-						_, _ = stagedOutput.WriteString(block)
-						continue
-					}
-					firstVisibleOutputScanGuard.Store(false)
-					applyStreamHeaders(true)
-					out := block
-					if stagedOutput.Len() > 0 {
-						out = stagedOutput.String() + block
-						stagedOutput.Reset()
-					}
-					restored := reverseToolNamesIfPresent(c, []byte(out))
-					if _, werr := w.Write(restored); werr != nil {
-						clientDisconnected = true
-						logger.LegacyPrintf("service.gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
-					} else {
-						flusher.Flush()
-						lastDataAt = time.Now()
-						resetKeepaliveTimer()
-					}
+				if !emitRestored(frame) {
+					return preVisibleOverflow()
 				}
 				if ev.processed != nil {
+					// 在 scanner 开始下一事件前公布本次恢复器留下的字节数。
+					scanCarryBytes.Store(int64(pendingCarryBytes))
 					close(ev.processed)
 				}
 				continue
 			}
 
-			if !visibleOutput.visible && len(line)+1 > anthropicFirstVisibleOutputMaxBytes-stagedOutput.Len()-pendingEventBytes {
-				return failBeforeVisibleOutput("first_visible_output_buffer_overflow", "Upstream SSE exceeded the 8 MiB first-visible-output buffer limit")
+			if !outputCommitted && !clientDisconnected && len(line)+1 > anthropicFirstVisibleOutputMaxBytes-stagedOutput.Len()-pendingEventBytes-pendingCarryBytes {
+				return preVisibleOverflow()
 			}
 			pendingEventBytes += len(line) + 1
 			pendingEventLines = append(pendingEventLines, line)
 
 		case <-terminalCh:
-			if !visibleOutput.visible && !clientDisconnected {
-				return failBeforeVisibleOutput("empty_visible_output", "Upstream stream ended without client-visible output")
-			}
-			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+			return finishTerminal()
 
 		case <-intervalCh:
 			if sawTerminalEvent {
@@ -1384,9 +1479,12 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				continue
 			}
 			if clientDisconnected {
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
+				return result(), fmt.Errorf("stream usage incomplete after timeout")
 			}
-			if !visibleOutput.visible {
+			if !outputCommitted {
+				if messageStartReportedOutput {
+					return finishReportedOutputError("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval), fmt.Errorf("stream data interval timeout"))
+				}
 				return failBeforeVisibleOutput("empty_visible_output", "Upstream stream produced no client-visible output before the idle timeout")
 			}
 			logger.LegacyPrintf("service.gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
@@ -1394,8 +1492,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 			}
+			flushCarry(false)
 			sendErrorEvent("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval))
-			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
+			return result(), fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:
 			if clientDisconnected {
@@ -1406,15 +1505,16 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				continue
 			}
 			keepaliveBlock := ": ping\n\n"
-			if visibleOutput.visible {
+			if outputCommitted {
 				keepaliveBlock = "event: ping\ndata: {\"type\": \"ping\"}\n\n"
 				if useNoopDeltaKeepalive && noopDeltaKeepaliveBlockIndex >= 0 {
 					if block, ok := buildClaudeCodeNoopDeltaKeepalive(noopDeltaKeepaliveBlockIndex, noopDeltaKeepaliveDeltaType); ok {
 						keepaliveBlock = block
 					}
 				}
+			} else {
+				applyStreamHeaders(false)
 			}
-			applyStreamHeaders(visibleOutput.visible)
 			if _, werr := fmt.Fprint(w, keepaliveBlock); werr != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.gateway", "Client disconnected during keepalive ping, continuing to drain upstream for billing")
@@ -1490,6 +1590,12 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.hasCacheReadInput = true
 		}
 		applyAnthropicCacheReadAliases(patch, usageObj)
+		// message_start 可能已带非零 output_tokens；流在 message_delta 前中断时它是
+		// 唯一已观测到的输出用量。message_delta 的 output_tokens 是累计值，后续覆盖即可。
+		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
+			patch.outputTokens = v
+			patch.hasOutputTokens = true
+		}
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
 				patch.cacheCreation5mTokens = v

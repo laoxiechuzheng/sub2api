@@ -143,7 +143,22 @@ func OpenAIImagesEndpointFromContext(ctx context.Context) bool {
 	return ok && enabled
 }
 
+type antigravityWireModelKey struct{}
+
+// withAntigravityWireModel 仅用于 Antigravity 转发后的限流判定，不重新应用账号模型映射。
+func withAntigravityWireModel(ctx context.Context, wireModel string) context.Context {
+	if wireModel = strings.TrimSpace(wireModel); wireModel != "" {
+		return context.WithValue(ctx, antigravityWireModelKey{}, wireModel)
+	}
+	return ctx
+}
+
 func resolveFinalAntigravityModelKey(ctx context.Context, account *Account, requestedModel string) string {
+	if ctx != nil && account != nil && account.Platform == PlatformAntigravity {
+		if wireModel, ok := ctx.Value(antigravityWireModelKey{}).(string); ok {
+			return wireModel
+		}
+	}
 	modelKey := mapAntigravityModel(account, requestedModel)
 	if modelKey == "" {
 		return ""

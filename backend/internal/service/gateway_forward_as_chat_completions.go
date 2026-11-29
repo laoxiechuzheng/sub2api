@@ -264,6 +264,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		}
 	}
 
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+	}
+
 	// 13. Handle normal response
 	// Read Anthropic SSE → convert to Responses events → convert to CC format
 	var result *ForwardResult
@@ -503,6 +507,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	anthState.Model = originalModel
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
@@ -631,27 +636,39 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			continue
 		}
 
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			continue
-		}
-		if event.Type == "" {
-			event.Type = eventType
-		}
 		mergeKiroCreditsFromAnthropicPayload(&usage, payload)
+		raw := streamEventBytes(payload)
+		observer.ObserveAnthropic(raw)
+		var restored [2][]byte
+		n := 1
+		if toolNameRestorer == nil {
+			restored[0] = raw
+		} else {
+			n = toolNameRestorer.restoreInto(raw, &restored)
+		}
+		for _, frame := range restored[:n] {
+			var event apicompat.AnthropicStreamEvent
+			if err := json.Unmarshal(frame, &event); err != nil {
+				continue
+			}
+			if event.Type == "" {
+				event.Type = eventType
+			}
 
-		// Forward received usage regardless of the client stream_options.
-		// The intermediate Responses converter synthesizes usage even when absent.
-		ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, payload) || event.Usage != nil
-
-		observer.ObserveAnthropic([]byte(payload))
-		stream.observe(&event, payload)
+			// 转发明确上报的 usage，包括带顶层 usage 的终止帧。
+			ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, string(frame)) || event.Usage != nil
+			stream.observe(&event, string(frame))
+			if stream.upstreamErrType != "" {
+				break
+			}
+			processAnthropicEvent(&event)
+		}
 		if stream.upstreamErrType != "" {
 			break
 		}
-		processAnthropicEvent(&event)
 	}
 
+	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processAnthropicEvent)
 	if failure := stream.failure(); failure != nil {
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 			writeAnthropicCompatCCStreamFailure(c, failure)

@@ -63,7 +63,7 @@ type compositeAccountRPMAdmission struct {
 }
 
 // WithCompositeAccountFallbackState shares successful RPM admission across
-// automatic attempts in the request's original group.
+// Composite attempts (explicit models or account tiers) in the original group.
 func WithCompositeAccountFallbackState(ctx context.Context, groupID int64) context.Context {
 	return context.WithValue(ctx, compositeAccountRPMKey{}, &compositeAccountRPMAdmission{groupID: groupID})
 }
@@ -179,10 +179,11 @@ type CompositeRouteTrace struct {
 	RequestKind     string
 	AccountFallback bool
 
-	mu             sync.Mutex
-	fallbackChain  string
-	usageSubmitted atomic.Bool
-	usageRecorded  atomic.Bool
+	mu                        sync.Mutex
+	fallbackChain             string
+	usageSubmitted            atomic.Bool
+	usageRecorded             atomic.Bool
+	responsesToolsUnsupported atomic.Bool
 }
 
 type compositeRouteTraceKey struct{}
@@ -220,6 +221,18 @@ func (t *CompositeRouteTrace) FallbackChain() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.fallbackChain
+}
+
+// MarkResponsesToolsUnsupported 标记尚未调用上游的本地能力拒绝。
+// 只有配置了显式路由的请求才能因它重试。
+func (t *CompositeRouteTrace) MarkResponsesToolsUnsupported() {
+	if t != nil && t.RouteID > 0 && !t.AccountFallback {
+		t.responsesToolsUnsupported.Store(true)
+	}
+}
+
+func (t *CompositeRouteTrace) ResponsesToolsUnsupported() bool {
+	return t != nil && t.responsesToolsUnsupported.Load()
 }
 
 func (t *CompositeRouteTrace) UsageRecorded() bool {
@@ -321,6 +334,7 @@ func DetectModelPlatform(model string) (string, bool) {
 		return PlatformGrok, true
 	case normalized == "k3",
 		normalized == "k3-256k",
+		isKimiK31Model(normalized),
 		strings.HasPrefix(normalized, "kimi-"),
 		strings.HasPrefix(normalized, "moonshot-"):
 		return PlatformKimi, true

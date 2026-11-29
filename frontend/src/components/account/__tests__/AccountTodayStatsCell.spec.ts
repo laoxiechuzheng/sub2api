@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import type { WindowStats } from '@/types'
 import AccountTodayStatsCell from '../AccountTodayStatsCell.vue'
 
 vi.mock('vue-i18n', async () => {
@@ -31,13 +32,15 @@ vi.mock('@/i18n', () => ({
   getLocale: () => 'en-US'
 }))
 
-const stats = {
+const baseStats: WindowStats = {
   requests: 2,
   tokens: 140600,
   cost: 0.77,
-  user_cost: 0.7,
-  kiro_credits: 0.17
+  standard_cost: 0.77,
+  user_cost: 0.7
 }
+
+const stats: WindowStats = { ...baseStats, kiro_credits: 0.17 }
 
 describe('AccountTodayStatsCell', () => {
   it('shows Kiro credits with estimated cost when unit price is configured', () => {
@@ -116,5 +119,52 @@ describe('AccountTodayStatsCell', () => {
     })
 
     expect(wrapper.text()).not.toContain('消费Credits')
+  })
+
+  it('shows both Kiro credits and upstream errors for a direct Kiro account', () => {
+    const wrapper = mount(AccountTodayStatsCell, {
+      props: { stats: { ...stats, upstream_errors: 12 }, platform: 'kiro' }
+    })
+
+    expect(wrapper.get('[data-testid="kiro-credits-row"]').text()).toContain('0.17')
+    expect(wrapper.get('[data-testid="today-upstream-errors"]').text()).toContain('12')
+  })
+
+  it('shows upstream errors but not credits for a Kiro relay account', () => {
+    const wrapper = mount(AccountTodayStatsCell, {
+      props: {
+        stats: { ...stats, upstream_errors: 12 },
+        platform: 'kiro',
+        isRelay: true,
+        kiroCreditUnitPriceUsd: 0.071
+      }
+    })
+
+    expect(wrapper.get('[data-testid="today-upstream-errors"]').text()).toContain('12')
+    expect(wrapper.find('[data-testid="kiro-credits-row"]').exists()).toBe(false)
+  })
+})
+
+const mountCell = (stats: WindowStats) => mount(AccountTodayStatsCell, { props: { stats } })
+
+describe('AccountTodayStatsCell upstream errors', () => {
+  it('highlights a non-zero upstream error count', () => {
+    const row = mountCell({ ...baseStats, upstream_errors: 12 }).get('[data-testid="today-upstream-errors"]')
+    expect(row.text()).toContain('admin.accounts.stats.upstreamErrors')
+    expect(row.text()).toContain('12')
+    expect(row.find('.text-red-600').exists()).toBe(true)
+  })
+
+  it('shows zero without highlighting', () => {
+    const row = mountCell({ ...baseStats, upstream_errors: 0 }).get('[data-testid="today-upstream-errors"]')
+    expect(row.text()).toContain('0')
+    expect(row.find('.text-red-600').exists()).toBe(false)
+  })
+
+  it('hides the row when the backend omits the count', () => {
+    expect(mountCell(baseStats).find('[data-testid="today-upstream-errors"]').exists()).toBe(false)
+    expect(
+      mountCell({ ...baseStats, upstream_errors: null }).find('[data-testid="today-upstream-errors"]').exists()
+    ).toBe(false)
   })
 })

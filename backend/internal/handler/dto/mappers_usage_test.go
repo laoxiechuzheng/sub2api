@@ -372,4 +372,124 @@ func TestUsageLogFromServiceAdmin_UpstreamCredits(t *testing.T) {
 	adminJSON, err := json.Marshal(UsageLogFromServiceAdmin(log))
 	require.NoError(t, err)
 	require.NotContains(t, string(adminJSON), "upstream_credits")
+	require.NotContains(t, string(adminJSON), "upstream_credit_cost")
+}
+
+func TestUsageLogApplyResponseModel(t *testing.T) {
+	t.Parallel()
+
+	strPtr := func(s string) *string { return &s }
+
+	cases := []struct {
+		name string
+		log  service.UsageLog
+		want *string
+	}{
+		{
+			name: "prefers upstream response model and hides mapping chain",
+			log: service.UsageLog{
+				Model:                 "claude-sonnet-4-5",
+				RequestedModel:        "claude-sonnet-4-5",
+				UpstreamModel:         strPtr("mid-model"),
+				UpstreamResponseModel: strPtr("final-model-20260101"),
+				ModelMappingChain:     strPtr("claude-sonnet-4-5→mid-model→final-model"),
+			},
+			want: strPtr("final-model-20260101"),
+		},
+		{
+			name: "falls back to upstream model",
+			log: service.UsageLog{
+				Model:          "gpt-5",
+				RequestedModel: "gpt-5",
+				UpstreamModel:  strPtr("gpt-5-mini"),
+			},
+			want: strPtr("gpt-5-mini"),
+		},
+		{
+			name: "falls back to billing model when requested differs",
+			log: service.UsageLog{
+				Model:          "gpt-5-mini",
+				RequestedModel: "gpt-5",
+			},
+			want: strPtr("gpt-5-mini"),
+		},
+		{
+			name: "omitted when final equals requested",
+			log: service.UsageLog{
+				Model:                 "gpt-5",
+				RequestedModel:        "gpt-5",
+				UpstreamResponseModel: strPtr(" gpt-5 "),
+			},
+			want: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := UsageLogFromService(&tc.log)
+			require.Nil(t, out.ResponseModel, "response_model must be opt-in")
+
+			out.ApplyResponseModel(&tc.log)
+			require.Equal(t, tc.want, out.ResponseModel)
+
+			raw, err := json.Marshal(out)
+			require.NoError(t, err)
+			require.NotContains(t, string(raw), "model_mapping_chain")
+			require.NotContains(t, string(raw), "upstream_model")
+		})
+	}
+}
+
+func TestUsageLogApplyResponseModel_KiroCompositeKeepsAdminFieldsPrivate(t *testing.T) {
+	t.Parallel()
+
+	channel := &service.Channel{
+		ID:             42,
+		FeaturesConfig: map[string]any{"expose_response_model": true},
+	}
+	upstream, final := "kiro-intermediate", "claude-sonnet-4-5-20250929"
+	chain := "public-sonnet→kiro-intermediate→claude-sonnet-4-5-20250929"
+	routeID, kind := int64(7), "conversation"
+	fallbackChain := "primary→kiro"
+	log := &service.UsageLog{
+		Model:                  "kiro-billing-model",
+		RequestedModel:         "public-sonnet",
+		ChannelID:              &channel.ID,
+		UpstreamModel:          &upstream,
+		UpstreamResponseModel:  &final,
+		ModelMappingChain:      &chain,
+		CompositeRouteID:       &routeID,
+		CompositeRouteKind:     &kind,
+		CompositeFallbackChain: &fallbackChain,
+		KiroCredits:            f64Ptr(8),
+		Account: &service.Account{
+			Platform: service.PlatformKiro,
+			Type:     service.AccountTypeOAuth,
+			Extra:    map[string]any{"kiro_credit_unit_price_usd": 0.0012},
+		},
+	}
+
+	user := UsageLogFromService(log)
+	require.Nil(t, user.ResponseModel)
+	require.True(t, channel.IsResponseModelExposed())
+	user.ApplyResponseModel(log)
+	userJSON, err := json.Marshal(user)
+	require.NoError(t, err)
+	var publicFields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(userJSON, &publicFields))
+	require.JSONEq(t, `"public-sonnet"`, string(publicFields["model"]))
+	require.JSONEq(t, `"claude-sonnet-4-5-20250929"`, string(publicFields["response_model"]))
+
+	adminJSON, err := json.Marshal(UsageLogFromServiceAdmin(log))
+	require.NoError(t, err)
+	var adminFields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(adminJSON, &adminFields))
+	for _, key := range []string{
+		"upstream_credits", "upstream_credit_cost", "composite_route_id", "composite_route_kind",
+		"composite_fallback_chain", "model_mapping_chain", "upstream_model", "upstream_response_model",
+	} {
+		require.Contains(t, adminFields, key)
+		require.NotContains(t, publicFields, key)
+	}
 }

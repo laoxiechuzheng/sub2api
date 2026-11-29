@@ -144,6 +144,16 @@ const baseImageRow = {
   image_size_breakdown: null,
 }
 
+function mockViewportWidth(width: number) {
+  const root = document.documentElement
+  const original = Object.getOwnPropertyDescriptor(root, 'clientWidth')
+  Object.defineProperty(root, 'clientWidth', { configurable: true, value: width })
+  return () => {
+    if (original) Object.defineProperty(root, 'clientWidth', original)
+    else Reflect.deleteProperty(root, 'clientWidth')
+  }
+}
+
 describe('admin UsageTable tooltip', () => {
   it('marks Composite-routed rows with route kind, rule id and fallback chain', () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', model: 'gpt-6.1-sol', upstream_model: 'backup' }
@@ -174,34 +184,84 @@ describe('admin UsageTable tooltip', () => {
     expect(wrapper.get('[data-request-id="not-routed"]').find('[data-testid="composite-route-badges"]').exists()).toBe(false)
   })
 
-    it('keeps token details inside the viewport near the right and bottom edges', async () => {
-      const width = window.innerWidth
-      const height = window.innerHeight
-      const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
-        return this.classList.contains('fixed')
-          ? { width: 260, height: 200 } as DOMRect
-          : { right: width - 4, top: height - 10, height: 20 } as DOMRect
-      })
-      const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
-      const wrapper = mount(UsageTable, {
-        props: { data: [row], loading: false, columns: [] },
-        global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
-      })
-      try {
-        await wrapper.find('.group.relative').trigger('mouseenter')
-        await nextTick()
-        const tooltip = wrapper.get<HTMLElement>('.fixed').element
-        expect(parseFloat(tooltip.style.left)).toBeLessThanOrEqual(width - 268)
-        expect(parseFloat(tooltip.style.left)).toBeGreaterThanOrEqual(8)
-        expect(parseFloat(tooltip.style.top)).toBeLessThanOrEqual(height - 108)
-        expect(tooltip.textContent).toContain('12h')
-      } finally {
-        wrapper.unmount()
-        bounds.mockRestore()
-      }
+  it('keeps token details inside the viewport near the right and bottom edges', async () => {
+    const viewportWidth = 375
+    const height = window.innerHeight
+    const restoreViewportWidth = mockViewportWidth(viewportWidth)
+    const anchorRect = new DOMRect(viewportWidth - 20, height - 20, 16, 16)
+    const boxRect = new DOMRect(0, 0, 260, 200)
+    const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('fixed') ? boxRect : anchorRect
     })
+    const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
+    const wrapper = mount(UsageTable, {
+      props: { data: [row], loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    try {
+      await wrapper.get('.group.relative').trigger('mouseenter')
+      await nextTick()
+      const tooltip = wrapper.get<HTMLElement>('.fixed').element
+      const left = parseFloat(tooltip.style.left)
+      const top = parseFloat(tooltip.style.top)
+      expect(left).toBe(anchorRect.left - 8 - boxRect.width)
+      expect(left).toBeGreaterThanOrEqual(8)
+      expect(left + boxRect.width).toBeLessThanOrEqual(viewportWidth - 8)
+      expect(top).toBeGreaterThanOrEqual(8)
+      expect(top + 200).toBeLessThanOrEqual(height - 8)
+      expect(tooltip.classList.contains('w-max')).toBe(true)
+      expect(tooltip.classList.contains('max-w-[calc(100vw-16px)]')).toBe(true)
+      expect(tooltip.classList.contains('-translate-y-1/2')).toBe(false)
+      expect(tooltip.textContent).toContain('12h')
+    } finally {
+      wrapper.unmount()
+      bounds.mockRestore()
+      restoreViewportWidth()
+    }
+  })
 
-    it('shows the two OpenAI cache-write buckets without Anthropic lifetime labels', async () => {
+  it.each([
+    ['token', 0],
+    ['cost', 1],
+  ] as const)('ignores stale %s hovers when leaving and re-entering the same row', async (_kind, triggerIndex) => {
+    const row = { ...baseImageRow, image_count: 0, billing_mode: 'token' }
+    const wrapper = mount(UsageTable, {
+      props: { data: [row], loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const trigger = wrapper.findAll('.group.relative')[triggerIndex]
+    const restoreViewportWidth = mockViewportWidth(375)
+    const measureAnchor = vi.fn()
+      .mockReturnValueOnce(new DOMRect(20, 50, 16, 16))
+      .mockReturnValueOnce(new DOMRect(150, 80, 16, 16))
+    const measureTooltip = vi.fn(() => new DOMRect(0, 0, 100, 40))
+    const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === trigger.element) return measureAnchor()
+      return this.classList.contains('fixed') ? measureTooltip() : new DOMRect()
+    })
+    try {
+      // 连续触发事件，不等待 Vue 刷新：首个 hover 必须失效，即使仍是同一行。
+      await Promise.all([
+        trigger.trigger('mouseenter'),
+        trigger.trigger('mouseleave'),
+        trigger.trigger('mouseenter'),
+      ])
+      await nextTick()
+      const tooltip = wrapper.get<HTMLElement>('.fixed').element
+      expect(measureTooltip).toHaveBeenCalledTimes(1)
+      expect(tooltip.style.left).toBe('174px')
+      expect(tooltip.style.top).toBe('68px')
+
+      await trigger.trigger('mouseleave')
+      expect(wrapper.find('.fixed').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      bounds.mockRestore()
+      restoreViewportWidth()
+    }
+  })
+
+  it('shows the two OpenAI cache-write buckets without Anthropic lifetime labels', async () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
     const wrapper = mount(UsageTable, {
       props: { data: [row], loading: false, columns: [] },
@@ -361,6 +421,41 @@ describe('admin UsageTable tooltip', () => {
     wrapper.unmount()
   })
 
+  it('keeps the cost tooltip inside a narrow mobile viewport', async () => {
+    const viewportWidth = 375
+    const restoreViewportWidth = mockViewportWidth(viewportWidth)
+    const anchorRect = new DOMRect(340, 100, 16, 16)
+    const boxRect = new DOMRect(0, 0, 260, 200)
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('fixed') ? boxRect : anchorRect
+    })
+    const wrapper = mount(UsageTable, {
+      props: { data: [{ ...baseImageRow, billing_mode: 'token', image_count: 0, input_cost: 0.01, input_tokens: 100 }], loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    try {
+      const triggers = wrapper.findAll('.group.relative')
+      await triggers[triggers.length - 1].trigger('mouseenter')
+      await nextTick()
+      await nextTick()
+      const tooltip = wrapper.get<HTMLElement>('.fixed').element
+      const left = parseFloat(tooltip.style.left)
+      const top = parseFloat(tooltip.style.top)
+      expect(left).toBe(anchorRect.left - 8 - boxRect.width)
+      expect(left).toBeGreaterThanOrEqual(8)
+      expect(left + boxRect.width).toBeLessThanOrEqual(viewportWidth - 8)
+      expect(top).toBe(8)
+      expect(top + boxRect.height).toBeLessThanOrEqual(window.innerHeight - 8)
+      expect(tooltip.classList.contains('max-w-[calc(100vw-16px)]')).toBe(true)
+      expect(tooltip.classList.contains('-translate-y-1/2')).toBe(false)
+      expect(tooltip.querySelector('.whitespace-nowrap')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      rectSpy.mockRestore()
+      restoreViewportWidth()
+    }
+  })
+
   it('shows service tier and billing breakdown in cost tooltip', async () => {
     const row = {
       request_id: 'req-admin-1',
@@ -494,6 +589,105 @@ describe('admin UsageTable tooltip', () => {
     const text = wrapper.text()
     expect(text).toContain('claude-sonnet-4')
     expect(text).toContain('claude-sonnet-4-20250514')
+  })
+
+  it.each([
+    ['shows', 'gpt-5.5-2026-01-01', true],
+    ['hides', null, false],
+  ])('%s the actual response model for user rows', (_label, responseModel, visible) => {
+    const row = {
+      request_id: 'req-user-model-1',
+      model: 'gpt-5.5',
+      response_model: responseModel,
+      actual_cost: 0,
+      total_cost: 0,
+      rate_multiplier: 1,
+      input_cost: 0,
+      output_cost: 0,
+      cache_creation_cost: 0,
+      cache_read_cost: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+    }
+
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [row],
+        loading: false,
+        columns: [],
+        showAccountBilling: false,
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStub,
+          EmptyState: true,
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain('gpt-5.5')
+    expect(text.includes('↳gpt-5.5-2026-01-01') || text.includes('↳ gpt-5.5-2026-01-01')).toBe(visible)
+  })
+
+  it('prefers the mapping chain, then the sent model, before the public response model', () => {
+    const row = {
+      ...baseImageRow, model: 'requested', upstream_model: 'sent', response_model: 'public-response',
+    }
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          { ...row, request_id: 'with-chain', model_mapping_chain: 'requested→mapped-in-chain' },
+          { ...row, request_id: 'with-sent-model' },
+          { ...row, request_id: 'same-response', upstream_model: 'requested', response_model: 'requested' },
+        ],
+        columns: [{ key: 'model', label: 'Model' }],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const chain = wrapper.get('[data-request-id="with-chain"]').text()
+    const sent = wrapper.get('[data-request-id="with-sent-model"]').text()
+    expect(chain).toContain('mapped-in-chain')
+    expect(chain).not.toContain('sent')
+    expect(sent).toContain('↳sent')
+    expect(sent).not.toContain('mapped-in-chain')
+    expect(wrapper.text()).not.toContain('public-response')
+    expect(wrapper.get('[data-request-id="same-response"]').text()).not.toContain('↳')
+    wrapper.unmount()
+  })
+
+  it('shows public response and user billing without admin columns or cost details', async () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{
+          ...baseImageRow,
+          account_rate_multiplier: undefined,
+          response_model: 'public-response',
+          upstream_credits: 1.25,
+          upstream_credit_cost: 0.08875,
+        }],
+        columns: [{ key: 'model', label: 'Model' }, { key: 'cost', label: 'Cost' }],
+        showAccountBilling: false,
+        showUpstreamEndpoint: false,
+      },
+      global: { stubs: { EmptyState: true, Icon: true, Teleport: true } },
+    })
+    try {
+      expect(wrapper.get('[title="usage.responseModel"]').text()).toContain('public-response')
+      expect(wrapper.text()).not.toContain('View diagnostic')
+      expect(wrapper.text()).not.toContain('Upstream response')
+      expect(wrapper.find('[data-testid="composite-route-badges"]').exists()).toBe(false)
+      await wrapper.get('.group.relative').trigger('mouseenter')
+      const tooltip = wrapper.get('.fixed')
+      expect(tooltip.text()).toContain('User billed')
+      expect(tooltip.text()).not.toContain('Account billed')
+      expect(tooltip.text()).not.toContain('Account rate')
+      expect(tooltip.find('[data-testid="usage-upstream-credits"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('shows requested and forwarded reasoning effort separately when they differ', () => {
@@ -988,5 +1182,44 @@ describe('admin UsageTable deleted-user badge', () => {
 
     expect(wrapper.text()).not.toContain('Deleted')
     expect(wrapper.text()).toContain('active@test.com')
+  })
+})
+
+describe('admin UsageTable username column', () => {
+  const DataTableStubWithUsername = {
+    props: ['data'],
+    template: `
+      <div>
+        <div v-for="row in data" :key="row.request_id" :data-request-id="row.request_id">
+          <slot name="cell-username" :row="row" />
+        </div>
+      </div>
+    `,
+  }
+
+  it('renders trimmed username when present and falls back to "-" when empty or missing', () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          { ...baseImageRow, request_id: 'req-with-username', user_id: 1, user: { id: 1, email: 'alice@test.com', username: '  Alice  ' } },
+          { ...baseImageRow, request_id: 'req-empty-username', user_id: 2, user: { id: 2, email: 'bob@test.com', username: '   ' } },
+          { ...baseImageRow, request_id: 'req-no-user', user_id: 3 },
+        ],
+        loading: false,
+        columns: [{ key: 'username', label: 'Username' }],
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStubWithUsername,
+          EmptyState: true,
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    expect(wrapper.get('[data-request-id="req-with-username"]').text()).toBe('Alice')
+    expect(wrapper.get('[data-request-id="req-empty-username"]').text()).toBe('-')
+    expect(wrapper.get('[data-request-id="req-no-user"]').text()).toBe('-')
   })
 })
