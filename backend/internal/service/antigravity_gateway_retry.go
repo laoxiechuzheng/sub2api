@@ -1001,7 +1001,7 @@ func antigravity429ModelFromUpstream(body []byte) string {
 			if value.Type == gjson.String {
 				candidate := normalizeAntigravityModelName(value.String())
 				if candidate != "" && strings.IndexFunc(candidate, func(r rune) bool {
-					return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || strings.ContainsRune("-._", r))
+					return (r < 'a' || r > 'z') && (r < '0' || r > '9') && !strings.ContainsRune("-._", r)
 				}) < 0 {
 					model = candidate
 					return false
