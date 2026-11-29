@@ -836,6 +836,71 @@ func TestHandleResponsesStreamingResponse_FlushesCarryOnEndPaths(t *testing.T) {
 	}
 }
 
+func TestAnthropicCompatStreaming_FlushesCarryBeforeCleanTerminal(t *testing.T) {
+	const done = "data: [DONE]\n\n"
+	stop := tnSSEEvent(`{"type":"message_stop"}`)
+	for _, bridge := range []string{"chat_completions", "responses"} {
+		for _, tc := range []struct {
+			name, terminal string
+			wholeText      bool
+			noMessageStart bool
+			lateContent    bool
+		}{
+			{name: "message_stop", terminal: stop},
+			{name: "DONE", terminal: done},
+			{name: "whole text at message_stop", terminal: stop, wholeText: true},
+			{name: "whole text at DONE", terminal: done, wholeText: true},
+			{name: "whole text before first chat chunk", terminal: stop, wholeText: true, noMessageStart: true},
+			{name: "late content cannot consume carry", terminal: stop, lateContent: true},
+		} {
+			if tc.noMessageStart && bridge != "chat_completions" {
+				continue
+			}
+			t.Run(bridge+"/"+tc.name, func(t *testing.T) {
+				c, rec := tnStaticContext(t)
+				stream, wantText := tnHeldStream(t), "use cc_sess"
+				if tc.wholeText {
+					wantText = "cc_sess"
+					stream = strings.Replace(stream, "use cc_sess", wantText, 1)
+				}
+				if tc.noMessageStart {
+					// Chat 丢弃文本块的前导事件；省略 message_start 的兼容上游此时还没有下游 chunk。
+					_, rest, ok := strings.Cut(stream, "\n\n")
+					require.True(t, ok)
+					stream = rest
+				}
+				stream += tc.terminal
+				if tc.lateContent {
+					stream += tnSSEEvent(tnSSEDelta(t, 0, "text_delta", "text", "_x!")) +
+						tnSSEEvent(`{"type":"message_delta","usage":{"output_tokens":7}}`)
+				}
+				resp := &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader(stream))}
+				svc := &GatewayService{}
+				var result *ForwardResult
+				var err error
+				path, terminal := "choices.0.delta.content", done
+				if bridge == "chat_completions" {
+					result, err = svc.handleCCStreamingFromAnthropic(resp, c, "model", "model", nil, time.Now())
+				} else {
+					path, terminal = "delta", "event: response.completed\n"
+					result, err = svc.handleResponsesStreamingResponse(resp, c, "model", "model", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+				}
+				require.NoError(t, err)
+				if tc.lateContent {
+					require.NotNil(t, result)
+					require.Equal(t, 7, result.Usage.OutputTokens, "尾窗口仍要合并迟到用量")
+				}
+				body := rec.Body.String()
+				require.Equal(t, wantText, tnClientJoined(body, path))
+				require.Equal(t, 1, strings.Count(body, terminal))
+				beforeTerminal, _, ok := strings.Cut(body, terminal)
+				require.True(t, ok)
+				require.Equal(t, wantText, tnClientJoined(beforeTerminal, path), "carry 必须先于客户端终态补发")
+			})
+		}
+	}
+}
+
 // 无映射时逐字节不改：假名原样送到客户端，静态前缀还原照旧。
 func TestHandleStreamingResponse_NoMappingKeepsBytes(t *testing.T) {
 	svc := newToolNameSplitGatewayService()

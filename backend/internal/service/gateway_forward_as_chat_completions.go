@@ -554,7 +554,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		return false
 	}
 
-	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) {
+	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent, allowAfterTerminal bool) {
 		if event == nil {
 			return
 		}
@@ -594,7 +594,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			return
 		}
 		// 固定 terminal usage 尾窗口排水结束后，才发出 completion。
-		if stream.drain.terminalSeen() && event.Type != "message_delta" {
+		if !allowAfterTerminal && stream.drain.terminalSeen() && event.Type != "message_delta" {
 			return
 		}
 
@@ -641,7 +641,8 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		observer.ObserveAnthropic(raw)
 		var restored [2][]byte
 		n := 1
-		if toolNameRestorer == nil {
+		// 终态后的数据用于尾排水，不能改写终态前留下的 carry。
+		if toolNameRestorer == nil || stream.drain.terminalSeen() {
 			restored[0] = raw
 		} else {
 			n = toolNameRestorer.restoreInto(raw, &restored)
@@ -661,14 +662,20 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			if stream.upstreamErrType != "" {
 				break
 			}
-			processAnthropicEvent(&event)
+			processAnthropicEvent(&event, false)
 		}
 		if stream.upstreamErrType != "" {
 			break
 		}
 	}
 
-	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processAnthropicEvent)
+	// 正常终态也允许补发整个被暂扣的首段正文；失败时仍不启动未写出的响应。
+	wrote := c.Writer.Size() != writerSizeBeforeStream || (stream.sawTerminal && stream.failure() == nil)
+	if !stream.disconnected() {
+		flushToolNameCarry(c, wrote, toolNameRestorer, func(event *apicompat.AnthropicStreamEvent) {
+			processAnthropicEvent(event, true)
+		})
+	}
 	if failure := stream.failure(); failure != nil {
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 			writeAnthropicCompatCCStreamFailure(c, failure)

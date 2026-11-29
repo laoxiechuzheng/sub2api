@@ -1566,6 +1566,86 @@ func TestAntigravityCompatQuotaExhaustedUsesWireModel(t *testing.T) {
 	}
 }
 
+func TestAntigravitySmartRetryQuotaExhaustedUsesLatestReset(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const requested = "gemini-4-argon"
+	const wireModel = "gemini-4-argon-high"
+	const limiterBody = `{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"model":"gemini-4-argon"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.5s"}]}}`
+	account := newAntigravityCompatAccount(AccountTypeOAuth)
+	account.Credentials["plan_type"] = "Pro"
+	account.Credentials["model_mapping"] = map[string]any{requested: requested, wireModel: wireModel}
+	upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{
+		{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(limiterBody))},
+		{StatusCode: http.StatusTooManyRequests, Header: http.Header{"X-Request-Id": {"quota-retry"}}, Body: io.NopCloser(strings.NewReader(quotaExhaustedAntigravity429Body))},
+	}}
+	repo := &stubAntigravityAccountRepo{}
+	cache := &stubSmartRetryCache{}
+	svc := &AntigravityGatewayService{accountRepo: repo, cache: cache}
+	body := []byte(`{"model":"gemini-4-argon-high","request":{}}`)
+	c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+	start := time.Now().Truncate(time.Second)
+	result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
+		ctx: c.Request.Context(), c: c, prefix: "test-quota-retry", account: account,
+		accessToken: "synthetic-test-token", action: "streamGenerateContent", body: body,
+		httpUpstream: upstream, accountRepo: repo, handleError: svc.handleUpstreamError,
+		requestedModel: requested, mappedModel: wireModel, isStickySession: true, groupID: 12, sessionHash: "sticky-test",
+	})
+	end := time.Now().Truncate(time.Second)
+	require.Nil(t, result)
+	switchErr, ok := IsAntigravityAccountSwitchError(err)
+	require.True(t, ok, "expected account switch, got %v", err)
+	require.Equal(t, account.ID, switchErr.OriginalAccountID)
+	require.True(t, switchErr.IsStickySession)
+	require.Len(t, upstream.requestBodies, 2, "initial 429 plus one retry only")
+	require.Len(t, repo.modelRateLimitCalls, 2)
+	for _, call := range repo.modelRateLimitCalls {
+		require.False(t, call.resetAt.Before(start.Add(2*time.Hour)), "must not reuse the initial 0.5s delay: %s", call.resetAt)
+		require.False(t, call.resetAt.After(end.Add(2*time.Hour)))
+	}
+	require.Equal(t, wireModel, switchErr.RateLimitedModel)
+	require.Equal(t, wireModel, repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, antigravityArgonModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	require.Empty(t, repo.rateCalls)
+	require.Len(t, cache.deleteCalls, 1)
+	require.Equal(t, int64(12), cache.deleteCalls[0].groupID)
+	require.Equal(t, "sticky-test", cache.deleteCalls[0].sessionHash)
+	rawEvents, ok := c.Get(OpsUpstreamErrorsKey)
+	require.True(t, ok)
+	events, ok := rawEvents.([]*OpsUpstreamErrorEvent)
+	require.True(t, ok)
+	require.Len(t, events, 1)
+	require.Equal(t, "quota-retry", events[0].UpstreamRequestID)
+}
+
+func TestAntigravityTempUnscheduleSwitchReportsWireModel(t *testing.T) {
+	const requested = "gemini-4-argon"
+	const wireModel = "gemini-4-argon-high"
+	for _, mapped := range []string{"", wireModel} {
+		t.Run("mapped="+mapped, func(t *testing.T) {
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			account.Credentials["model_mapping"] = map[string]any{requested: requested, wireModel: wireModel}
+			account.Credentials["temp_unschedulable_enabled"] = true
+			account.Credentials["temp_unschedulable_rules"] = []any{map[string]any{
+				"error_code": float64(http.StatusServiceUnavailable), "keywords": []any{"maintenance"},
+				"duration_minutes": float64(30), "scope": TempUnschedScopeModel,
+			}}
+			repo := &stubAntigravityAccountRepo{}
+			svc := &AntigravityGatewayService{rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil)}
+			handled, status, err := svc.applyErrorPolicy(antigravityRetryLoopParams{
+				ctx: withAntigravityWireModel(context.Background(), mapped), account: account,
+				requestedModel: requested, mappedModel: mapped, isStickySession: true,
+			}, http.StatusServiceUnavailable, nil, []byte(`{"error":{"message":"maintenance"}}`))
+			require.True(t, handled)
+			require.Equal(t, http.StatusServiceUnavailable, status)
+			switchErr, ok := IsAntigravityAccountSwitchError(err)
+			require.True(t, ok, "expected account switch, got %v", err)
+			require.True(t, switchErr.IsStickySession)
+			require.Len(t, repo.modelRateLimitCalls, 1)
+			require.Equal(t, repo.modelRateLimitCalls[0].modelKey, switchErr.RateLimitedModel)
+		})
+	}
+}
+
 func TestAntigravityMessagesRectifierQuotaExhaustedUsesWireModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const requested = "gemini-4-argon"

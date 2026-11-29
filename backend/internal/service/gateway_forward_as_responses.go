@@ -957,7 +957,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// 下游写失败后和 terminal 尾窗口内仍继续累计 usage。
-	processEvent := func(event *apicompat.AnthropicStreamEvent) {
+	processEvent := func(event *apicompat.AnthropicStreamEvent, allowAfterTerminal bool) {
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -979,7 +979,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			return
 		}
 		// 等固定 usage 尾窗口排水结束后，再转换最终事件。
-		if stream.drain.terminalSeen() && event.Type != "message_delta" {
+		if !allowAfterTerminal && stream.drain.terminalSeen() && event.Type != "message_delta" {
 			return
 		}
 		writeEvents(apicompat.AnthropicEventToResponsesEvents(event, state))
@@ -1027,7 +1027,8 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		observer.ObserveAnthropic(raw)
 		var restored [2][]byte
 		n := 1
-		if toolNameRestorer == nil {
+		// 终态后的数据用于尾排水，不能改写终态前留下的 carry。
+		if toolNameRestorer == nil || stream.drain.terminalSeen() {
 			restored[0] = raw
 		} else {
 			n = toolNameRestorer.restoreInto(raw, &restored)
@@ -1049,14 +1050,19 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			if stream.upstreamErrType != "" {
 				break
 			}
-			processEvent(&event)
+			processEvent(&event, false)
 		}
 		if stream.upstreamErrType != "" {
 			break
 		}
 	}
 
-	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+	if !stream.disconnected() {
+		// 合成 delta 属于终态前已收到的数据，允许在尾排水后、最终帧前补发。
+		flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, func(event *apicompat.AnthropicStreamEvent) {
+			processEvent(event, true)
+		})
+	}
 	return finalizeStream()
 }
 

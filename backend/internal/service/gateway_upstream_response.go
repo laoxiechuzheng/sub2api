@@ -991,9 +991,6 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					usage.InputTokens+usage.CacheReadInputTokens+usage.CacheCreationInputTokens),
 		}
 	}
-	preVisibleOverflow := func() (*streamingResult, error) {
-		return failBeforeVisibleOutput("first_visible_output_buffer_overflow", "Upstream SSE exceeded the 8 MiB first-visible-output buffer limit")
-	}
 	useNoopDeltaKeepalive := c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
 	noopDeltaKeepaliveBlockIndex := -1
 	noopDeltaKeepaliveDeltaType := ""
@@ -1358,6 +1355,15 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 		return result(), err
 	}
+	preVisibleOverflow := func() (*streamingResult, error) {
+		const reason = "first_visible_output_buffer_overflow"
+		const message = "Upstream SSE exceeded the 8 MiB first-visible-output buffer limit"
+		if messageStartReportedOutput {
+			// 已计量的尝试必须结算；超限不应释放前导或触发换号。
+			return finishReportedOutputError(reason, message, errAnthropicFirstVisibleOutputLimit)
+		}
+		return failBeforeVisibleOutput(reason, message)
+	}
 
 	for {
 		// 队列持续 ready 时 select 可能一直处理 ping；绝对期限必须优先检查。
@@ -1481,10 +1487,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if clientDisconnected {
 				return result(), fmt.Errorf("stream usage incomplete after timeout")
 			}
-			if !outputCommitted {
-				if messageStartReportedOutput {
-					return finishReportedOutputError("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval), fmt.Errorf("stream data interval timeout"))
-				}
+			if !outputCommitted && !messageStartReportedOutput {
 				return failBeforeVisibleOutput("empty_visible_output", "Upstream stream produced no client-visible output before the idle timeout")
 			}
 			logger.LegacyPrintf("service.gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
@@ -1492,9 +1495,14 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 			}
+			timeoutMessage := fmt.Sprintf("upstream stream idle for %s", streamInterval)
+			timeoutErr := errors.New("stream data interval timeout")
+			if !outputCommitted {
+				return finishReportedOutputError("stream_timeout", timeoutMessage, timeoutErr)
+			}
 			flushCarry(false)
-			sendErrorEvent("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval))
-			return result(), fmt.Errorf("stream data interval timeout")
+			sendErrorEvent("stream_timeout", timeoutMessage)
+			return result(), timeoutErr
 
 		case <-keepaliveCh:
 			if clientDisconnected {

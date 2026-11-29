@@ -144,31 +144,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 	if resp.StatusCode == http.StatusTooManyRequests &&
 		category == antigravity429QuotaExhausted &&
 		p.account.Platform == PlatformAntigravity {
-		logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d quota_exhausted account=%d body=%s (cool down and switch account, skip same-account retries)",
-			p.prefix, resp.StatusCode, p.account.ID, truncateForLog(respBody, 200))
-		// 切换信号到上层只剩 503，在这里保留上游 429 的原因供运维排查。
-		appendOpsUpstreamError(p.c, OpsUpstreamErrorEvent{
-			ProxyID:            opsUpstreamProxyID(p.account),
-			ProxyName:          opsUpstreamProxyName(p.account),
-			Platform:           p.account.Platform,
-			AccountID:          p.account.ID,
-			AccountName:        p.account.Name,
-			UpstreamStatusCode: resp.StatusCode,
-			UpstreamRequestID:  resp.Header.Get("x-request-id"),
-			Kind:               "failover",
-			Message:            sanitizeUpstreamErrorMessage(strings.TrimSpace(extractAntigravityErrorMessage(respBody))),
-			Detail:             s.getUpstreamErrorDetail(respBody),
-		})
-		s.applyAntigravity429Cooldown(p, resp, respBody)
-		s.clearStickySession(p.ctx, p.groupID, p.sessionHash)
-		return &smartRetryResult{
-			action: smartRetryActionBreakWithResp,
-			switchError: &AntigravityAccountSwitchError{
-				OriginalAccountID: p.account.ID,
-				RateLimitedModel:  cmp.Or(quotaModel, p.mappedModel, p.requestedModel),
-				IsStickySession:   p.isStickySession,
-			},
-		}
+		return s.switchAntigravityQuotaExhausted(p, resp, respBody, quotaModel)
 	}
 
 	// 情况1: retryDelay >= 阈值，限流模型并切换账号
@@ -292,6 +268,12 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				_ = retryResp.Body.Close()
 			}
 
+			// 配额耗尽与短时限流是不同状态；用本次 429 的重置时间，而不是上一轮 RetryInfo。
+			if !isModelCapacityExhausted && p.account.Platform == PlatformAntigravity &&
+				retryResp.StatusCode == http.StatusTooManyRequests && classifyAntigravity429(lastRetryBody) == antigravity429QuotaExhausted {
+				return s.switchAntigravityQuotaExhausted(p, retryResp, lastRetryBody, antigravity429ModelFromUpstream(lastRetryBody))
+			}
+
 			// Honor updated reset information even on the final attempt: it also
 			// determines the cooldown below. A long delay requests model limiting
 			// rather than another in-place retry, but is still authoritative.
@@ -372,6 +354,35 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 
 	// 未触发智能重试，继续默认重试逻辑
 	return &smartRetryResult{action: smartRetryActionContinue}
+}
+
+// switchAntigravityQuotaExhausted 使用当前 429 的配额重置时间冷却账号并切换。
+func (s *AntigravityGatewayService) switchAntigravityQuotaExhausted(p antigravityRetryLoopParams, resp *http.Response, respBody []byte, quotaModel string) *smartRetryResult {
+	logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d quota_exhausted account=%d body=%s (cool down and switch account, skip same-account retries)",
+		p.prefix, resp.StatusCode, p.account.ID, truncateForLog(respBody, 200))
+	// 切换信号到上层只剩 503，在这里保留上游 429 的原因供运维排查。
+	appendOpsUpstreamError(p.c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(p.account),
+		ProxyName:          opsUpstreamProxyName(p.account),
+		Platform:           p.account.Platform,
+		AccountID:          p.account.ID,
+		AccountName:        p.account.Name,
+		UpstreamStatusCode: resp.StatusCode,
+		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		Kind:               "failover",
+		Message:            sanitizeUpstreamErrorMessage(strings.TrimSpace(extractAntigravityErrorMessage(respBody))),
+		Detail:             s.getUpstreamErrorDetail(respBody),
+	})
+	s.applyAntigravity429Cooldown(p, resp, respBody)
+	s.clearStickySession(p.ctx, p.groupID, p.sessionHash)
+	return &smartRetryResult{
+		action: smartRetryActionBreakWithResp,
+		switchError: &AntigravityAccountSwitchError{
+			OriginalAccountID: p.account.ID,
+			RateLimitedModel:  cmp.Or(quotaModel, p.mappedModel, p.requestedModel),
+			IsStickySession:   p.isStickySession,
+		},
+	}
 }
 
 // handleSingleAccountRetryInPlace 单账号 503 退避重试的原地重试逻辑。

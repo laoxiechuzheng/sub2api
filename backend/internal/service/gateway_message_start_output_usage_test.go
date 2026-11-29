@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	kiropkg "github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -132,6 +134,135 @@ func TestHandleStreamingResponse_MessageStartOutputOnlyProtectsIncompleteStream(
 			}
 			require.Empty(t, rec.Body.String())
 			require.Empty(t, rec.Header().Get("X-Request-Id"))
+		})
+	}
+}
+
+func TestHandleStreamingResponse_ReportedOutputIdleAppliesAccountTimeout(t *testing.T) {
+	for _, output := range []int{0, 8} {
+		t.Run(fmt.Sprintf("output=%d", output), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, rec := tnStaticContext(t)
+				svc := newToolNameSplitGatewayService()
+				svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+				repo := &errorPolicyRepoStub{}
+				svc.rateLimitService = &RateLimitService{accountRepo: repo, settingService: NewSettingService(&settingRepoStub{values: map[string]string{
+					SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
+				}}, nil)}
+				stream := tnSSEEvent(fmt.Sprintf(`{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":%d}}}`, output))
+				resp, _ := stallingAnthropicUpstream(t, stream)
+				result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+				var failover *UpstreamFailoverError
+				if output == 0 {
+					require.ErrorAs(t, err, &failover)
+					require.Nil(t, result)
+					require.Zero(t, repo.tempCalls, "原有空流仍走自己的 failover 策略")
+				} else {
+					require.ErrorContains(t, err, "stream data interval timeout")
+					require.NotErrorAs(t, err, &failover)
+					require.NotNil(t, result)
+					require.Equal(t, output, result.usage.OutputTokens)
+					require.Equal(t, 1, repo.tempCalls, "达到阈值的超时必须执行现有账号惩罚")
+				}
+				require.Empty(t, rec.Body.String())
+			})
+		})
+	}
+}
+
+func TestHandleStreamingResponse_ReportedOutputPreVisibleOverflow(t *testing.T) {
+	const heartbeat = ": ping\n\n"
+	for _, tc := range []struct {
+		name       string
+		output     int
+		heartbeat  bool
+		scannerCap bool
+	}{
+		{name: "positive accumulated overflow", output: 8},
+		{name: "positive accumulated overflow after heartbeat", output: 8, heartbeat: true},
+		{name: "positive scanner overflow", output: 8, scannerCap: true},
+		{name: "zero output accumulated overflow"},
+		{name: "zero output scanner overflow after heartbeat", heartbeat: true, scannerCap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec := tnStaticContext(t)
+			if tc.heartbeat {
+				c.Header("Content-Type", "text/event-stream")
+				_, err := c.Writer.WriteString(heartbeat)
+				require.NoError(t, err)
+				c.Writer.Flush()
+			}
+			start := tnSSEEvent(fmt.Sprintf(`{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":%d}}}`, tc.output))
+			held := tnSSEEvent(tnSSEDelta(t, 0, "text_delta", "text", "cc_sess"))
+			frame := ": private prelude " + strings.Repeat("x", anthropicFirstVisibleOutputMaxBytes/8) + "\n\n"
+			overflow := strings.Repeat(frame, 8)
+			if tc.scannerCap {
+				overflow = ": " + strings.Repeat("x", anthropicFirstVisibleOutputMaxBytes)
+			}
+			resp := &http.Response{Header: http.Header{"X-Request-Id": {"private-attempt"}}, Body: io.NopCloser(io.MultiReader(strings.NewReader(start+held), strings.NewReader(overflow)))}
+			result, err := newToolNameSplitGatewayService().handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+
+			body := rec.Body.String()
+			var failover *UpstreamFailoverError
+			if tc.output == 0 {
+				require.ErrorAs(t, err, &failover)
+				require.Contains(t, string(failover.ResponseBody), "first_visible_output_buffer_overflow")
+				require.True(t, failover.SafeToFailoverAfterWrite)
+				require.Nil(t, result)
+				if tc.heartbeat {
+					require.Equal(t, heartbeat, body)
+				} else {
+					require.Empty(t, body)
+				}
+			} else {
+				require.ErrorIs(t, err, errAnthropicFirstVisibleOutputLimit)
+				require.NotErrorAs(t, err, &failover)
+				require.NotNil(t, result)
+				require.Equal(t, 2, result.usage.InputTokens)
+				require.Equal(t, tc.output, result.usage.OutputTokens)
+				require.Nil(t, result.firstTokenMs)
+				if tc.heartbeat {
+					payload := requireGatewayKeepaliveErrorEvent(t, body, heartbeat)
+					require.Equal(t, "first_visible_output_buffer_overflow", payload.Error.Type)
+					require.Contains(t, payload.Error.Message, "8 MiB")
+					require.True(t, IsResponseCommitted(c))
+				} else {
+					require.Empty(t, body)
+					require.False(t, c.Writer.Written())
+				}
+			}
+			require.NotContains(t, body, "message_start")
+			require.NotContains(t, body, "cc_sess")
+			require.NotContains(t, body, "private prelude")
+			require.Empty(t, rec.Header().Get("X-Request-Id"))
+		})
+	}
+}
+
+func TestHandleStreamingResponse_ReportedOutputKeepsExplicitErrorTyped(t *testing.T) {
+	start := tnSSEEvent(`{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":8}}}`)
+	kiroError := &kiropkg.KiroUpstreamException{Type: "ContentFilteredException", Message: "CONTENT_FILTERED"}
+	for _, tc := range []struct {
+		name, platform, frame string
+	}{
+		{name: "Anthropic overloaded", platform: PlatformAnthropic, frame: tnSSEEvent(`{"type":"error","error":{"type":"overloaded_error","message":"fixture overloaded"}}`)},
+		{name: "Kiro content filtered", platform: PlatformKiro, frame: kiroUpstreamExceptionSSE(kiroError)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, rec, err := runAnthropicVisibleOutputStreamForAccount(t, start+tc.frame, &Account{ID: 1, Platform: tc.platform})
+			var streamErr *sseStreamErrorEventError
+			require.ErrorAs(t, err, &streamErr)
+			_, raw, ok := strings.Cut(tc.frame, "\ndata: ")
+			require.True(t, ok)
+			require.Equal(t, strings.TrimSpace(raw), streamErr.RawData)
+			require.True(t, streamErr.SafeToFailoverAfterWrite)
+			require.Nil(t, result)
+			require.Empty(t, rec.Body.String())
+			if tc.platform == PlatformKiro {
+				exc := kiroUpstreamExceptionFromSSE(streamErr.RawData)
+				require.NotNil(t, exc)
+				require.Equal(t, http.StatusBadRequest, kiroUpstreamExceptionStatus(exc))
+			}
 		})
 	}
 }
