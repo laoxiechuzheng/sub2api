@@ -1025,15 +1025,15 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		return ""
 	}
 
-	// Explicit client session headers take precedence and are isolated by API key.
-	// 仅 Kiro 分组启用，其他平台保持原有 hash 行为。
-	if isKiroGroup(parsed.Group) {
+	kiroGroup := isKiroGroup(parsed.Group)
+	// Kiro retains its legacy header-first priority.
+	if kiroGroup {
 		if hash, ok := s.hashStickySessionHint(parsed, parsed.ExplicitSessionID, "explicit_session_header"); ok {
 			return hash
 		}
 	}
 
-	// 1. 最高优先级：从 metadata.user_id 提取 session_xxx
+	// Prefer a session ID from metadata.user_id before the remaining hints.
 	if parsed.MetadataUserID != "" {
 		uid := ParseMetadataUserID(parsed.MetadataUserID)
 		if uid != nil && uid.SessionID != "" {
@@ -1051,8 +1051,12 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		)
 	}
 
-	if isKiroGroup(parsed.Group) {
+	if kiroGroup {
 		if hash, ok := s.hashStickySessionHint(parsed, parsed.BodySessionID, "body_session_id"); ok {
+			return hash
+		}
+	} else if isOpenAICompatStickyProtocol(parsed.protocol) {
+		if hash, ok := s.hashOpenAICompatStickySessionHint(parsed); ok {
 			return hash
 		}
 	}
@@ -1070,7 +1074,7 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 
 	// Kiro replays the full conversation with a new conversation ID on each request.
 	// Use the stable system prompt (or first user message) so later turns remain sticky.
-	if isKiroGroup(parsed.Group) {
+	if kiroGroup {
 		if !parsed.Group.EffectiveKiroAutoStickyEnabled() {
 			slog.Info("sticky.hash_source", "source", "kiro_auto_sticky_disabled")
 			return ""
@@ -1080,6 +1084,12 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		if stableSeed == "" {
 			stableSeed = extractFirstUserMessageTextFromRaw(parsed.MessagesRaw())
 			source = "kiro_first_user_message"
+		}
+		if stableSeed == "" && parsed.protocol == "responses" {
+			var anchor strings.Builder
+			appendResponsesSessionAnchorFromRaw(&anchor, parsed.InputRaw())
+			stableSeed = strings.TrimSpace(anchor.String())
+			source = "kiro_responses_input"
 		}
 		if stableSeed == "" {
 			return ""
@@ -1125,6 +1135,23 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	}
 
 	return ""
+}
+
+func isOpenAICompatStickyProtocol(protocol string) bool {
+	return protocol == "chat_completions" || protocol == "responses"
+}
+
+func (s *GatewayService) hashOpenAICompatStickySessionHint(parsed *ParsedRequest) (string, bool) {
+	for _, hint := range [...]struct{ value, prefix, source string }{
+		{parsed.PromptCacheKey, "pck|", "prompt_cache_key"},
+		{parsed.ExplicitSessionID, "hdr|", "explicit_session_header"},
+		{parsed.BodySessionID, "body|", "body_session_id"},
+	} {
+		if value := strings.TrimSpace(hint.value); value != "" {
+			return s.hashStickySessionHint(parsed, hint.prefix+value, hint.source)
+		}
+	}
+	return "", false
 }
 
 func (s *GatewayService) hashStickySessionHint(parsed *ParsedRequest, sessionID, source string) (string, bool) {
@@ -1295,8 +1322,14 @@ func (s *GatewayService) extractCacheableContent(parsed *ParsedRequest) string {
 	}
 
 	systemText := extractCacheableTextFromSystemRaw(parsed.SystemRaw())
-	if messageText := extractCacheableTextFromMessagesRaw(parsed.MessagesRaw()); messageText != "" {
+	messageLevel := isOpenAICompatStickyProtocol(parsed.protocol) && !isKiroGroup(parsed.Group)
+	if messageText := extractCacheableTextFromMessagesRaw(parsed.MessagesRaw(), messageLevel); messageText != "" {
 		return messageText
+	}
+	if messageLevel && parsed.protocol == "responses" {
+		if inputText := extractCacheableTextFromMessagesRaw(parsed.InputRaw(), true); inputText != "" {
+			return inputText
+		}
 	}
 	return systemText
 }
@@ -1489,7 +1522,7 @@ func extractCacheableTextFromSystemRaw(raw []byte) string {
 	return builder.String()
 }
 
-func extractCacheableTextFromMessagesRaw(raw []byte) string {
+func extractCacheableTextFromMessagesRaw(raw []byte, messageLevel bool) string {
 	messages := parseRawJSONView(raw)
 	if !messages.IsArray() {
 		return ""
@@ -1497,22 +1530,24 @@ func extractCacheableTextFromMessagesRaw(raw []byte) string {
 	var text string
 	messages.ForEach(func(_, msg gjson.Result) bool {
 		content := msg.Get("content")
-		if !content.IsArray() {
+		marked := messageLevel && msg.Get("cache_control.type").String() == "ephemeral"
+		if !marked && content.IsArray() {
+			content.ForEach(func(_, part gjson.Result) bool {
+				marked = part.Get("cache_control.type").String() == "ephemeral"
+				return !marked
+			})
+		}
+		if !marked {
 			return true
 		}
-		found := false
-		content.ForEach(func(_, part gjson.Result) bool {
-			if part.Get("cache_control.type").String() == "ephemeral" {
-				found = true
-				return false
-			}
-			return true
-		})
-		if found {
-			text = extractTextFromContentRaw(content)
-			return false
+		if messageLevel {
+			var builder strings.Builder
+			appendResponsesContentText(&builder, content)
+			text = builder.String()
+			return text == ""
 		}
-		return true
+		text = extractTextFromContentRaw(content)
+		return false
 	})
 	return text
 }

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -802,18 +804,18 @@ func antigravityCompatIntPtr(v int) *int { return &v }
 func TestAntigravityCompatRoutesByMappedModelFamily(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
-		model         string
-		wantSessionID bool
+		model          string
+		wantClaudeBody bool
 	}{
-		{model: "gemini-3.1-pro-high", wantSessionID: false},
-		{model: "claude-sonnet-4-5", wantSessionID: true},
+		{model: "gemini-3.1-pro-high"},
+		{model: "claude-sonnet-4-5", wantClaudeBody: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.model, func(t *testing.T) {
 			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
 			svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
-			body := []byte(`{"model":"` + tt.model + `","messages":[{"role":"user","content":"ok"}],"max_tokens":8}`)
+			body := []byte(`{"model":"` + tt.model + `","messages":[{"role":"system","content":"Keep replies brief."},{"role":"user","content":"ok"}],"max_tokens":8}`)
 			c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", body)
 
 			result, err := svc.ForwardAsChatCompletions(
@@ -828,7 +830,221 @@ func TestAntigravityCompatRoutesByMappedModelFamily(t *testing.T) {
 			require.NotNil(t, result)
 			require.Len(t, upstream.requestBodies, 1)
 			require.Equal(t, tt.model, gjson.GetBytes(upstream.requestBodies[0], "model").String())
-			require.Equal(t, tt.wantSessionID, gjson.GetBytes(upstream.requestBodies[0], "request.sessionId").Exists())
+			wire := upstream.requestBodies[0]
+			toolConfig := gjson.GetBytes(wire, "request.toolConfig")
+			systemParts := gjson.GetBytes(wire, "request.systemInstruction.parts").Raw
+			if tt.wantClaudeBody {
+				require.Equal(t, "VALIDATED", toolConfig.Get("functionCallingConfig.mode").String())
+				require.Contains(t, systemParts, "--- [SYSTEM_PROMPT_END] ---")
+			} else {
+				require.False(t, toolConfig.Exists())
+				require.NotContains(t, systemParts, "--- [SYSTEM_PROMPT_END] ---")
+			}
+			require.Regexp(t, `^-\d+$`, gjson.GetBytes(wire, "request.sessionId").String())
+		})
+	}
+}
+
+func TestAntigravityCompatGeminiSessionID_ChatAndResponses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []struct {
+		name, path, messages, system string
+		forward                      func(*AntigravityGatewayService, context.Context, *gin.Context, *Account, []byte, *ParsedRequest) (*ForwardResult, error)
+	}{
+		{"chat_completions", "/v1/chat/completions", "messages", `{"role":"system","content":"Shared system"},`, (*AntigravityGatewayService).ForwardAsChatCompletions},
+		{"responses", "/v1/responses", "input", `{"role":"developer","content":"Shared system"},`, (*AntigravityGatewayService).ForwardAsResponses},
+	} {
+		t.Run(protocol.name, func(t *testing.T) {
+			const first = `{"role":"user","content":"first"}`
+			const other = `{"role":"user","content":"other"}`
+			const continued = first + `,{"role":"assistant","content":"reply"},{"role":"user","content":"next"}`
+			forward := func(t *testing.T, apiKeyID int64, hints, header, turns string) string {
+				t.Helper()
+				body := []byte(fmt.Sprintf(`{"model":"gemini-3.1-pro-high",%q:[%s%s]%s}`, protocol.messages, protocol.system, turns, hints))
+				c, _ := newAntigravityCompatContext(http.MethodPost, protocol.path, body)
+				c.Request.Header.Set("X-Session-ID", header)
+				var parsed *ParsedRequest
+				if apiKeyID != 0 {
+					var err error
+					parsed, err = ParseGatewayRequest(NewRequestBodyRef(body), protocol.name)
+					require.NoError(t, err)
+					parsed.SessionContext = &SessionContext{APIKeyID: apiKeyID}
+					parsed.ExplicitSessionID = strings.TrimSpace(header)
+				}
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+				result, err := protocol.forward(svc, c.Request.Context(), c, newAntigravityCompatAccount(AccountTypeOAuth), body, parsed)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Len(t, upstream.requestBodies, 1)
+				wire := upstream.requestBodies[0]
+				for _, raw := range []string{"private-cache-a", "private-cache-b", "private-session-a", "private-session-b", "private-body-id", "private-meta-id"} {
+					require.NotContains(t, string(wire), raw)
+				}
+				id := gjson.GetBytes(wire, "request.sessionId")
+				require.Equal(t, gjson.String, id.Type)
+				require.Regexp(t, `^-\d+$`, id.String())
+				return id.String()
+			}
+			const cacheA = `,"prompt_cache_key":"private-cache-a"`
+			const cacheB = `,"prompt_cache_key":"private-cache-b"`
+			const headerA = "private-session-a"
+			const headerB = "private-session-b"
+			t.Run("cache key shares across user text and wins over headers", func(t *testing.T) {
+				id := forward(t, 17, cacheA, "", first)
+				require.Equal(t, id, forward(t, 17, cacheA, "", other))
+				require.Equal(t, id, forward(t, 17, cacheA, headerA, first))
+				require.Equal(t, id, forward(t, 17, cacheA, headerB, first))
+				require.NotEqual(t, id, forward(t, 17, cacheB, headerA, first))
+				require.NotEqual(t, id, forward(t, 18, cacheA, "", first))
+			})
+			t.Run("header survives changed first user and appended history", func(t *testing.T) {
+				id := forward(t, 17, "", headerA, first)
+				require.Equal(t, id, forward(t, 17, "", headerA, other))
+				require.Equal(t, id, forward(t, 17, "", headerA, continued))
+				require.NotEqual(t, id, forward(t, 17, "", headerB, first))
+			})
+			t.Run("body and metadata are stable and namespaced", func(t *testing.T) {
+				const bodyID = `,"conversation_id":"private-body-id"`
+				const meta = `,"metadata":{"user_id":"private-meta-id"}`
+				body := forward(t, 17, bodyID, "", first)
+				require.Equal(t, body, forward(t, 17, bodyID+meta, "", other))
+				require.Equal(t, forward(t, 17, "", headerA, first), forward(t, 17, bodyID+meta, headerA, other))
+				metadata := forward(t, 17, meta, "", first)
+				require.Equal(t, metadata, forward(t, 17, meta, "", other))
+				require.NotEqual(t, body, metadata)
+				require.NotEqual(t, body, forward(t, 17, "", "private-body-id", first))
+			})
+			t.Run("implicit session anchors to first user", func(t *testing.T) {
+				id := forward(t, 17, "", "", first)
+				require.Equal(t, id, forward(t, 17, "", "", continued))
+				require.NotEqual(t, id, forward(t, 17, "", "", other))
+			})
+			t.Run("nil parsed request still reads original hints", func(t *testing.T) {
+				const metadataCache = `,"metadata":{"promptCacheKey":"private-cache-a"}`
+				id := forward(t, 0, cacheA, "", first)
+				require.Equal(t, id, forward(t, 0, metadataCache, headerA, other))
+				require.Equal(t, forward(t, 0, "", headerA, first), forward(t, 0, "", headerA, continued))
+			})
+		})
+	}
+}
+
+func TestAntigravityCompatGeminiSessionIDWithoutContentUsesRandomFallback(t *testing.T) {
+	svc := &AntigravityGatewayService{}
+	body := []byte(`{"messages":[{"role":"user","content":"  "}]}`)
+	var ids [2]string
+	for i := range ids {
+		wire, err := svc.buildAntigravityCompatGeminiBody(context.Background(), body, nil, "test-project", "gemini-3.1-pro-high")
+		require.NoError(t, err)
+		require.True(t, gjson.GetBytes(wire, "request.systemInstruction.parts.0.text").Exists())
+		ids[i] = gjson.GetBytes(wire, "request.sessionId").String()
+		require.Regexp(t, `^-\d+$`, ids[i])
+	}
+	require.NotEqual(t, ids[0], ids[1])
+}
+
+func TestAntigravityCompatGeminiSessionIDUsesAuthenticatedContextAndOriginalBody(t *testing.T) {
+	const apiKeyID = int64(17)
+	const model = "gemini-3.1-pro-high"
+	for _, tc := range []struct {
+		name, hints, seed string
+		ginAPIKey         bool
+		parsed            *ParsedRequest
+	}{
+		{"nil parsed uses Gin API key", `,"prompt_cache_key":"cache"`, "ag:k=17:pck=cache", true, nil},
+		{"partial parse uses HTTP context and original cache key", `,"prompt_cache_key":"cache"`, "ag:k=17:pck=cache", false, &ParsedRequest{}},
+		{"partial parse uses original body ID", `,"conversation_id":"thread"`, "ag:k=17:body=thread", false, &ParsedRequest{}},
+		{"partial parse uses original metadata", `,"metadata":{"user_id":"metadata-user"}`, "ag:k=17:meta=metadata-user", true, &ParsedRequest{}},
+		{"nonzero parsed API key remains first", `,"prompt_cache_key":"cache"`, "ag:k=18:pck=cache", true, &ParsedRequest{SessionContext: &SessionContext{APIKeyID: 18}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"` + model + `","input":"first question"` + tc.hints + `}`)
+			c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+			if tc.ginAPIKey {
+				c.Set("api_key", &APIKey{ID: apiKeyID})
+			} else {
+				c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.APIKeyID, apiKeyID))
+			}
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+			svc := newAntigravityCompatService(config.GatewayConfig{}, upstream)
+			_, err := svc.ForwardAsResponses(c.Request.Context(), c, newAntigravityCompatAccount(AccountTypeOAuth), body, tc.parsed)
+			require.NoError(t, err)
+			require.Len(t, upstream.requestBodies, 1)
+			require.Equal(t, antigravity.GenerateStableSessionIDFromSeed(tc.seed), gjson.GetBytes(upstream.requestBodies[0], "request.sessionId").String())
+		})
+	}
+}
+
+func TestAntigravityCompatQuotaExhaustedClearsSelectedSessionWithoutCacheBilling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+		StatusCode: http.StatusTooManyRequests,
+		Body:       io.NopCloser(strings.NewReader(quotaExhaustedAntigravity429Body)),
+	}}}
+	svc := newAntigravityCompatService(config.GatewayConfig{}, upstream)
+	svc.accountRepo = &stubAntigravityAccountRepo{}
+	cache := &stubSmartRetryCache{}
+	svc.cache = cache
+	body := []byte(`{"model":"gemini-3.1-pro-high","input":"first"}`)
+	c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+	groupID := int64(19)
+	const selectedKey = "gemini:selected-session"
+	parsed := &ParsedRequest{GroupID: &groupID, StickySessionKey: selectedKey}
+	result, err := svc.ForwardAsResponses(c.Request.Context(), c, newAntigravityCompatAccount(AccountTypeOAuth), body, parsed)
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Nil(t, result)
+	require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+	require.False(t, failover.ForceCacheBilling)
+	require.Len(t, upstream.requestBodies, 1)
+	require.Len(t, cache.deleteCalls, 1)
+	require.Equal(t, groupID, cache.deleteCalls[0].groupID)
+	require.Equal(t, selectedKey, cache.deleteCalls[0].sessionHash)
+}
+
+func TestAntigravityCompatSessionIDStaysOutOfDirectGeminiRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		host    string
+		account *Account
+	}{
+		{
+			host: "generativelanguage.googleapis.com",
+			account: &Account{Platform: PlatformGemini, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "studio-key"}},
+		},
+		{
+			host: "aiplatform.googleapis.com",
+			account: &Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount,
+				Credentials: map[string]any{"auth_mode": "apikey", "api_key": "vertex-key", "location": "us-central1"}},
+		},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)),
+			}
+			var upstreamHost string
+			upstream := &queuedHTTPUpstreamStub{
+				responses: []*http.Response{resp},
+				onCall: func(req *http.Request, _ *queuedHTTPUpstreamStub) {
+					upstreamHost = req.URL.Hostname()
+				},
+			}
+			svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
+			body := []byte(`{"model":"gemini-3-flash-preview","messages":[{"role":"user","content":"first"}],"prompt_cache_key":"private-cache-key"}`)
+			c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", body)
+			c.Request.Header.Set("X-Session-ID", "private-session-id")
+			result, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, tc.account, body)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, tc.host, upstreamHost)
+			require.Len(t, upstream.requestBodies, 1)
+			wire := upstream.requestBodies[0]
+			require.False(t, gjson.GetBytes(wire, "sessionId").Exists())
+			require.False(t, gjson.GetBytes(wire, "request.sessionId").Exists())
 		})
 	}
 }

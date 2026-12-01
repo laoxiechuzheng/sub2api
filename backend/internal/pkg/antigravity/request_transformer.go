@@ -22,23 +22,31 @@ var (
 	sessionRandMutex sync.Mutex
 )
 
-// generateStableSessionID 基于用户消息内容生成稳定的 session ID
-func generateStableSessionID(contents []GeminiContent) string {
-	// 查找第一个 user 消息的文本
-	for _, content := range contents {
-		if content.Role == "user" && len(content.Parts) > 0 {
-			if text := content.Parts[0].Text; text != "" {
-				h := sha256.Sum256([]byte(text))
-				n := int64(binary.BigEndian.Uint64(h[:8])) & 0x7FFFFFFFFFFFFFFF
-				return "-" + strconv.FormatInt(n, 10)
-			}
-		}
-	}
-	// 回退：生成随机 session ID
+// GenerateStableSessionIDFromSeed hashes a seed into Antigravity's "-<int63>" session ID format.
+func GenerateStableSessionIDFromSeed(seed string) string {
+	h := sha256.Sum256([]byte(seed))
+	n := int64(binary.BigEndian.Uint64(h[:8])) & 0x7FFFFFFFFFFFFFFF
+	return "-" + strconv.FormatInt(n, 10)
+}
+
+// GenerateRandomSessionID generates a fallback "-<int63>" session ID.
+func GenerateRandomSessionID() string {
 	sessionRandMutex.Lock()
 	n := sessionRand.Int63n(9_000_000_000_000_000_000)
 	sessionRandMutex.Unlock()
 	return "-" + strconv.FormatInt(n, 10)
+}
+
+// generateStableSessionID 基于用户消息内容生成稳定的 session ID
+func generateStableSessionID(contents []GeminiContent) string {
+	for _, content := range contents {
+		if content.Role == "user" && len(content.Parts) > 0 {
+			if text := content.Parts[0].Text; text != "" {
+				return GenerateStableSessionIDFromSeed(text)
+			}
+		}
+	}
+	return GenerateRandomSessionID()
 }
 
 type TransformOptions struct {

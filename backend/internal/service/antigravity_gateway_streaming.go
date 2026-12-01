@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -364,7 +366,10 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
 
+	var usageAcc geminiUsageAccumulator
 	usage := &ClaudeUsage{}
+	var mergedUsageMetadata map[string]any
+	var lastFinishReason string
 	var firstTokenMs *int
 	var last map[string]any
 	var lastWithParts map[string]any
@@ -474,8 +479,12 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 			last = parsed
 
 			// 提取 usage
-			if u := extractGeminiUsage(inner); u != nil {
+			if u, ok := usageAcc.Observe(inner); ok {
 				usage = u
+			}
+			mergedUsageMetadata = mergeGeminiUsageMetadataMap(mergedUsageMetadata, parsed["usageMetadata"])
+			if finishReason := strings.TrimSpace(extractGeminiFinishReason(parsed)); finishReason != "" {
+				lastFinishReason = finishReason
 			}
 
 			// Check for MALFORMED_FUNCTION_CALL
@@ -526,6 +535,18 @@ returnResponse:
 	if len(collectedParts) > 0 {
 		finalResponse = mergeCollectedPartsToResponse(finalResponse, collectedParts)
 	}
+	restoreFinishReason := lastFinishReason != "" && strings.TrimSpace(extractGeminiFinishReason(finalResponse)) == ""
+	if len(mergedUsageMetadata) > 0 || restoreFinishReason {
+		finalResponse = maps.Clone(finalResponse)
+	}
+	if len(mergedUsageMetadata) > 0 {
+		finalResponse["usageMetadata"] = mergedUsageMetadata
+	}
+	if restoreFinishReason {
+		candidates, candidate := cloneGeminiFirstCandidate(finalResponse)
+		candidate["finishReason"] = lastFinishReason
+		finalResponse["candidates"] = candidates
+	}
 
 	respBody, err := json.Marshal(finalResponse)
 	if err != nil {
@@ -536,37 +557,97 @@ returnResponse:
 	return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}, nil
 }
 
-// getOrCreateGeminiParts 获取 Gemini 响应的 parts 结构，返回深拷贝和更新回调
-func getOrCreateGeminiParts(response map[string]any) (result map[string]any, existingParts []any, setParts func([]any)) {
-	// 深拷贝 response
-	result = make(map[string]any)
-	for k, v := range response {
-		result[k] = v
-	}
-
-	// 获取或创建 candidates
-	candidates, ok := result["candidates"].([]any)
-	if !ok || len(candidates) == 0 {
-		candidates = []any{map[string]any{}}
-	}
-
-	// 获取第一个 candidate
-	candidate, ok := candidates[0].(map[string]any)
+// mergeGeminiUsageMetadataMap preserves earlier counters when a frame omits them.
+func mergeGeminiUsageMetadataMap(dst map[string]any, rawUsage any) map[string]any {
+	usage, ok := rawUsage.(map[string]any)
 	if !ok {
+		return dst
+	}
+	for _, key := range [...]string{"promptTokenCount", "candidatesTokenCount", "cachedContentTokenCount", "thoughtsTokenCount", "totalTokenCount"} {
+		if value := usage[key]; value != nil {
+			if dst == nil {
+				dst = make(map[string]any)
+			}
+			dst[key] = value
+		}
+	}
+	for _, key := range [...]string{"candidatesTokensDetails", "promptTokensDetails"} {
+		if details, ok := usage[key].([]any); ok && len(details) > 0 {
+			if dst == nil {
+				dst = make(map[string]any)
+			}
+			if key == "candidatesTokensDetails" {
+				previous, _ := dst[key].([]any)
+				details = mergeGeminiCandidateTokenDetails(previous, details)
+			}
+			dst[key] = details
+		}
+	}
+	return dst
+}
+
+func mergeGeminiCandidateTokenDetails(previous, current []any) []any {
+	merged := slices.Clone(previous)
+	indices := make(map[string]int, len(previous))
+	for i, detail := range merged {
+		if modality := geminiTokenDetailModality(detail); modality != "" {
+			indices[modality] = i
+		}
+	}
+	for _, detail := range current {
+		modality := geminiTokenDetailModality(detail)
+		if i, ok := indices[modality]; ok {
+			merged[i] = detail
+			continue
+		}
+		if modality != "" {
+			indices[modality] = len(merged)
+		}
+		merged = append(merged, detail)
+	}
+	return merged
+}
+
+func geminiTokenDetailModality(detail any) string {
+	fields, _ := detail.(map[string]any)
+	modality, _ := fields["modality"].(string)
+	return modality
+}
+
+func cloneGeminiFirstCandidate(response map[string]any) ([]any, map[string]any) {
+	candidates, _ := response["candidates"].([]any)
+	if len(candidates) == 0 {
+		candidate := make(map[string]any)
+		return []any{candidate}, candidate
+	}
+
+	candidates = slices.Clone(candidates)
+	candidate, _ := candidates[0].(map[string]any)
+	if candidate == nil {
 		candidate = make(map[string]any)
-		candidates[0] = candidate
+	} else {
+		candidate = maps.Clone(candidate)
 	}
+	candidates[0] = candidate
+	return candidates, candidate
+}
 
-	// 获取或创建 content
-	content, ok := candidate["content"].(map[string]any)
-	if !ok {
+// getOrCreateGeminiParts 获取 Gemini 响应的 parts 结构，复制要修改的路径并返回更新回调。
+func getOrCreateGeminiParts(response map[string]any) (result map[string]any, existingParts []any, setParts func([]any)) {
+	result = maps.Clone(response)
+	candidates, candidate := cloneGeminiFirstCandidate(response)
+
+	content, _ := candidate["content"].(map[string]any)
+	if content == nil {
 		content = map[string]any{"role": "model"}
-		candidate["content"] = content
+	} else {
+		content = maps.Clone(content)
 	}
+	candidate["content"] = content
 
 	// 获取现有 parts
-	existingParts, ok = content["parts"].([]any)
-	if !ok {
+	existingParts, _ = content["parts"].([]any)
+	if existingParts == nil {
 		existingParts = []any{}
 	}
 
@@ -787,6 +868,8 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 	var firstTokenMs *int
 	var last map[string]any
 	var lastWithParts map[string]any
+	var mergedUsageMetadata map[string]any
+	var lastFinishReason string
 	var collectedParts []map[string]any // 收集所有 parts（包括 text、thinking、functionCall、inlineData 等）
 	var meaningfulResponse bool
 
@@ -886,9 +969,14 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 			}
 
 			// 最后的错误帧可能没有 parts，必须在聚合选择前保留失败原因。
-			if extractGeminiFinishReason(parsed) == "MALFORMED_FUNCTION_CALL" {
+			finishReason := strings.TrimSpace(extractGeminiFinishReason(parsed))
+			if finishReason == "MALFORMED_FUNCTION_CALL" {
 				return nil, nil, antigravity.ErrMalformedFunctionCall
 			}
+			if finishReason != "" {
+				lastFinishReason = finishReason
+			}
+			mergedUsageMetadata = mergeGeminiUsageMetadataMap(mergedUsageMetadata, parsed["usageMetadata"])
 
 			last = parsed
 
@@ -900,7 +988,7 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 				// 收集所有 parts（text、thinking、functionCall、inlineData 等）
 				collectedParts = append(collectedParts, parts...)
 			}
-			if len(parts) > 0 || strings.TrimSpace(extractGeminiFinishReason(parsed)) != "" {
+			if len(parts) > 0 || finishReason != "" {
 				meaningfulResponse = true
 				if firstTokenMs == nil {
 					ms := int(time.Since(startTime).Milliseconds())
@@ -935,6 +1023,15 @@ returnResponse:
 	// 将收集的所有 parts 合并到最终响应中
 	if len(collectedParts) > 0 {
 		finalResponse = mergeCollectedPartsToResponse(finalResponse, collectedParts)
+	}
+	finalResponse = maps.Clone(finalResponse)
+	if len(mergedUsageMetadata) > 0 {
+		finalResponse["usageMetadata"] = mergedUsageMetadata
+	}
+	if lastFinishReason != "" && strings.TrimSpace(extractGeminiFinishReason(finalResponse)) == "" {
+		candidates, candidate := cloneGeminiFirstCandidate(finalResponse)
+		candidate["finishReason"] = lastFinishReason
+		finalResponse["candidates"] = candidates
 	}
 
 	// 序列化为 JSON（Gemini 格式）

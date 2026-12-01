@@ -1,11 +1,82 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGeminiResponseToChatCompletionsCacheUsage(t *testing.T) {
+	const cacheHit = `{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":50}}`
+	const noCache = `{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50}}`
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		override *ClaudeUsage
+		want     ClaudeUsage
+	}{
+		{"direct cache hit", cacheHit, nil, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 50}},
+		{"direct no cache", noCache, nil, ClaudeUsage{InputTokens: 1000, OutputTokens: 50}},
+		{"override adds cache", noCache, &ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 50}, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 50}},
+		{"override clears cache", cacheHit, &ClaudeUsage{InputTokens: 1000, OutputTokens: 50}, ClaudeUsage{InputTokens: 1000, OutputTokens: 50}},
+		{"all-zero override", cacheHit, &ClaudeUsage{}, ClaudeUsage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, usage, err := geminiResponseToChatCompletions(nil, "gemini-2.5-flash", []byte(tc.raw), tc.override)
+			require.NoError(t, err)
+			require.Equal(t, &tc.want, usage)
+			require.NotNil(t, resp.Usage)
+			require.Equal(t, tc.want.InputTokens+tc.want.CacheReadInputTokens, resp.Usage.PromptTokens)
+			require.Equal(t, tc.want.OutputTokens, resp.Usage.CompletionTokens)
+			if tc.want.CacheReadInputTokens == 0 {
+				require.Nil(t, resp.Usage.PromptTokensDetails)
+			} else {
+				require.NotNil(t, resp.Usage.PromptTokensDetails)
+				require.Equal(t, tc.want.CacheReadInputTokens, resp.Usage.PromptTokensDetails.CachedTokens)
+			}
+		})
+	}
+}
+
+func TestGeminiForwardAsChatCompletionsOmitsSessionIDForDirectUpstreams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, accountType, host string
+		credentials             map[string]any
+	}{
+		{"AI Studio", AccountTypeAPIKey, "generativelanguage.googleapis.com", map[string]any{"api_key": "fixture-key"}},
+		{"Vertex", AccountTypeServiceAccount, "aiplatform.googleapis.com", map[string]any{"api_key": "fixture-key", "auth_mode": "apikey", "tier_id": "vertex", "location": "us-central1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &geminiCompatHTTPUpstreamStub{response: &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)),
+			}}
+			svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
+			account := &Account{ID: 1, Concurrency: 1, Platform: PlatformGemini, Type: tc.accountType, Credentials: tc.credentials}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			body := []byte(`{"model":"gemini-3-flash-preview","prompt_cache_key":"fixture-cache","messages":[{"role":"user","content":"hi"}]}`)
+			c.Request.Header.Set("X-Session-ID", "fixture-session")
+
+			_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.NotNil(t, upstream.lastReq)
+			require.Equal(t, tc.host, upstream.lastReq.URL.Host)
+			outbound, err := io.ReadAll(upstream.lastReq.Body)
+			require.NoError(t, err)
+			require.NotContains(t, string(outbound), `"sessionId"`)
+		})
+	}
+}
 
 func TestGeminiResponseToChatCompletionsPreservesInlineData(t *testing.T) {
 	tests := []struct {

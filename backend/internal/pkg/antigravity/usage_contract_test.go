@@ -64,3 +64,43 @@ func TestGeminiUsageMapping_MissingPromptTokenCountKeepsInputNonNegative(t *test
 		require.Equal(t, 30, usage.CacheReadInputTokens)
 	})
 }
+
+func TestGeminiStreamingUsageAccumulatesPresentCounters(t *testing.T) {
+	const first = `{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":5}}`
+	for _, tc := range []struct {
+		name  string
+		usage string
+		want  ClaudeUsage
+	}{
+		{"empty", `{}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 5}},
+		{"null", `null`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 5}},
+		{"null counters and auxiliary field", `{"promptTokenCount":null,"cachedContentTokenCount":null,"trafficType":"ON_DEMAND"}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 5}},
+		{"no cache counter", `{"promptTokenCount":1000,"candidatesTokenCount":20,"thoughtsTokenCount":10}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 30}},
+		{"only candidates", `{"candidatesTokenCount":20}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 20}},
+		{"explicit zero cache", `{"promptTokenCount":1000,"cachedContentTokenCount":0,"candidatesTokenCount":20}`, ClaudeUsage{InputTokens: 1000, OutputTokens: 20}},
+		{"only image count", `{"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":12}]}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 5, ImageOutputTokens: 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewStreamingProcessor("gemini-4-hydrogen")
+			start := p.ProcessLine(`data: {"response":` + first + `}`)
+			require.Contains(t, string(start), `"cache_read_input_tokens":800`)
+			delta := p.ProcessLine(`data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":` + tc.usage + `}`)
+			require.Contains(t, string(delta), "event: message_delta")
+			require.Contains(t, string(delta), "event: message_stop")
+			end, finalUsage := p.Finish()
+			require.Empty(t, end)
+			require.Equal(t, &tc.want, finalUsage)
+		})
+	}
+}
+
+func TestGeminiStreamingUsageObservesFramesAfterFinish(t *testing.T) {
+	p := NewStreamingProcessor("gemini-4-hydrogen")
+	finished := p.ProcessLine(`data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":5,"thoughtsTokenCount":10,"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":12}]}}`)
+	require.Contains(t, string(finished), "event: message_stop")
+	tail := p.ProcessLine(`data: {"response":{"usageMetadata":{"candidatesTokenCount":20,"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":20}]}}}`)
+	require.Empty(t, tail)
+	end, usage := p.Finish()
+	require.Empty(t, end)
+	require.Equal(t, &ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 30, ImageOutputTokens: 12}, usage)
+}

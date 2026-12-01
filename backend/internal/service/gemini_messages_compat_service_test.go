@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type geminiCompatHTTPUpstreamStub struct {
@@ -1255,19 +1256,25 @@ func TestExtractGeminiUsage(t *testing.T) {
 	}
 }
 
-func TestGeminiStreamsRetainUsageAfterEmptyMetadata(t *testing.T) {
+func TestGeminiStreamsAccumulatePresentUsageCounters(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	const model = "gemini-2.5-flash"
-	const measured = `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":13,"cachedContentTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":1}}` + "\n\n"
-	want := ClaudeUsage{InputTokens: 10, OutputTokens: 5, CacheReadInputTokens: 3}
+	const measured = `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":5}}` + "\n\n"
 
-	for _, trailer := range []struct{ name, payload string }{
-		{"empty object", `{"usageMetadata":{}}`},
-		{"null", `{"usageMetadata":null}`},
+	for _, trailer := range []struct {
+		name, payload string
+		want          ClaudeUsage
+	}{
+		{"empty object", `{}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 5}},
+		{"null", `null`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 5}},
+		{"missing cache", `{"promptTokenCount":1000,"candidatesTokenCount":20,"thoughtsTokenCount":10}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 30}},
+		{"only candidates", `{"candidatesTokenCount":20}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 20}},
+		{"explicit zero cache", `{"promptTokenCount":1000,"cachedContentTokenCount":0,"candidatesTokenCount":20}`, ClaudeUsage{InputTokens: 1000, OutputTokens: 20}},
+		{"null counters with image usage", `{"promptTokenCount":null,"cachedContentTokenCount":null,"candidatesTokenCount":null,"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":12}]}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 5, ImageOutputTokens: 12}},
 	} {
 		t.Run(trailer.name, func(t *testing.T) {
-			stream := measured + "data: " + trailer.payload + "\n\ndata: [DONE]\n\n"
+			stream := measured + "data: {\"usageMetadata\":" + trailer.payload + "}\n\ndata: [DONE]\n\n"
 			newResponse := func() *http.Response {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(stream))}
 			}
@@ -1282,26 +1289,97 @@ func TestGeminiStreamsRetainUsageAfterEmptyMetadata(t *testing.T) {
 				rec := httptest.NewRecorder()
 				result, err := svc.handleChatCompletionsStreamingResponseFromGemini(newContext(rec), newResponse(), time.Now(), model, false, true)
 				require.NoError(t, err)
-				require.Equal(t, &want, result.usage)
+				require.Equal(t, &trailer.want, result.usage)
+				require.Contains(t, rec.Body.String(), `"prompt_tokens":1000`)
+				require.Contains(t, rec.Body.String(), fmt.Sprintf(`"completion_tokens":%d`, trailer.want.OutputTokens))
+				if trailer.want.CacheReadInputTokens > 0 {
+					require.Contains(t, rec.Body.String(), `"cached_tokens":800`)
+				} else {
+					require.NotContains(t, rec.Body.String(), `"cached_tokens"`)
+				}
 				require.Contains(t, rec.Body.String(), "data: [DONE]")
 			})
 			t.Run("Messages", func(t *testing.T) {
-				result, err := svc.handleStreamingResponse(newContext(httptest.NewRecorder()), newResponse(), time.Now(), model)
+				rec := httptest.NewRecorder()
+				result, err := svc.handleStreamingResponse(newContext(rec), newResponse(), time.Now(), model)
 				require.NoError(t, err)
-				require.Equal(t, &want, result.usage)
+				require.Equal(t, &trailer.want, result.usage)
+				if trailer.want.CacheReadInputTokens > 0 {
+					require.Contains(t, rec.Body.String(), `"cache_read_input_tokens":800`)
+				} else {
+					require.NotContains(t, rec.Body.String(), `"cache_read_input_tokens"`)
+				}
 			})
 			t.Run("Gemini native", func(t *testing.T) {
 				rec := httptest.NewRecorder()
 				result, err := svc.handleNativeStreamingResponse(newContext(rec), newResponse(), time.Now(), false, nil, "")
 				require.NoError(t, err)
-				require.Equal(t, &want, result.usage)
+				require.Equal(t, &trailer.want, result.usage)
 				require.Equal(t, stream, rec.Body.String())
 			})
 			t.Run("collected stream", func(t *testing.T) {
 				_, usage, err := collectGeminiSSE(nil, strings.NewReader(stream), false)
 				require.NoError(t, err)
-				require.Equal(t, &want, usage)
+				require.Equal(t, &trailer.want, usage)
 			})
+		})
+	}
+}
+
+func TestGeminiMessagesNonStreamingUsageSerialization(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, wantJSON string
+		want                *ClaudeUsage
+	}{
+		{"cache hit", `{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":50}}`, `{"input_tokens":200,"output_tokens":50,"cache_read_input_tokens":800}`, &ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 50}},
+		{"zero cache", `{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":0,"candidatesTokenCount":50}}`, `{"input_tokens":1000,"output_tokens":50}`, &ClaudeUsage{InputTokens: 1000, OutputTokens: 50}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, usage := convertGeminiToClaudeMessage(nil, "gemini-2.5-flash", []byte(tc.raw), false)
+			require.Equal(t, tc.want, usage)
+			wire, err := json.Marshal(resp)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.wantJSON, gjson.GetBytes(wire, "usage").Raw)
+		})
+	}
+}
+
+func TestGeminiOAuthMessagesNonStreamingUsageFromSSETrailer(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, first, tail, wantJSON string
+		want                        ClaudeUsage
+	}{
+		{"final cache hit", `{"promptTokenCount":1000,"candidatesTokenCount":5}`, `{"cachedContentTokenCount":800,"candidatesTokenCount":50}`, `{"input_tokens":200,"output_tokens":50,"cache_read_input_tokens":800}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 50}},
+		{"cache-only aggregate", `{}`, `{"cachedContentTokenCount":800}`, `{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":800}`, ClaudeUsage{CacheReadInputTokens: 800}},
+		{"explicit zero cache", `{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":5}`, `{"cachedContentTokenCount":0,"candidatesTokenCount":50}`, `{"input_tokens":1000,"output_tokens":50}`, ClaudeUsage{InputTokens: 1000, OutputTokens: 50}},
+		{"image-only aggregate", `{}`, `{"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":12}]}`, `{"input_tokens":0,"output_tokens":0}`, ClaudeUsage{ImageOutputTokens: 12}},
+		{"all-zero aggregate clears stale cache", `{"cachedContentTokenCount":800}`, `{"cachedContentTokenCount":0}`, `{"input_tokens":0,"output_tokens":0}`, ClaudeUsage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":" + tc.first + "}}\n\n" +
+				"data: {\"response\":{\"usageMetadata\":" + tc.tail + "}}\n\ndata: [DONE]\n\n"
+			upstream := &geminiCompatHTTPUpstreamStub{response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(stream)),
+			}}
+			svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}, tokenProvider: &GeminiTokenProvider{}}
+			account := &Account{
+				ID: 71, Platform: PlatformGemini, Type: AccountTypeOAuth, Concurrency: 1,
+				Credentials: map[string]any{"oauth_type": "code_assist", "access_token": "synthetic-test-token", "project_id": "fixture-project"},
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			body := []byte(`{"model":"gemini-2.5-flash","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hello"}]}`)
+
+			result, err := svc.Forward(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, tc.want, result.Usage)
+			require.JSONEq(t, tc.wantJSON, gjson.GetBytes(rec.Body.Bytes(), "usage").Raw)
+			require.Equal(t, "/v1internal:streamGenerateContent", upstream.lastReq.URL.Path)
 		})
 	}
 }

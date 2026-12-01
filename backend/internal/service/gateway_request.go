@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -105,6 +106,7 @@ var gatewayRequestBodySeed = maphash.MakeSeed()
 // between attempts cannot retain an old request body or mutable request state.
 type gatewayRequestBodyState struct {
 	model, metadataUserID, outputEffort, speed string
+	promptCacheKey                             string
 	stream, hasSystem, thinkingEnabled         bool
 	maxTokens                                  int
 	protocol                                   string
@@ -115,7 +117,8 @@ type gatewayRequestBodyState struct {
 func (p *ParsedRequest) saveBodyState() {
 	p.Body.parsed = &gatewayRequestBodyState{
 		model: p.Model, metadataUserID: p.MetadataUserID, outputEffort: p.OutputEffort, speed: p.Speed,
-		stream: p.Stream, hasSystem: p.HasSystem, thinkingEnabled: p.ThinkingEnabled, maxTokens: p.MaxTokens,
+		promptCacheKey: p.PromptCacheKey,
+		stream:         p.Stream, hasSystem: p.HasSystem, thinkingEnabled: p.ThinkingEnabled, maxTokens: p.MaxTokens,
 		protocol: p.protocol, systemRange: p.systemRange, messagesRange: p.messagesRange, inputRange: p.inputRange,
 		fingerprint: maphash.Bytes(gatewayRequestBodySeed, p.Body.Bytes()),
 	}
@@ -123,6 +126,7 @@ func (p *ParsedRequest) saveBodyState() {
 
 func (p *ParsedRequest) restoreBodyState(state *gatewayRequestBodyState) {
 	p.Model, p.MetadataUserID, p.OutputEffort, p.Speed = state.model, state.metadataUserID, state.outputEffort, state.speed
+	p.PromptCacheKey = state.promptCacheKey
 	p.Stream, p.HasSystem, p.ThinkingEnabled, p.MaxTokens = state.stream, state.hasSystem, state.thinkingEnabled, state.maxTokens
 	p.protocol = state.protocol
 	p.systemRange, p.messagesRange, p.inputRange = state.systemRange, state.messagesRange, state.inputRange
@@ -171,6 +175,7 @@ func clearGatewayRequestDerivedState(parsed *ParsedRequest) {
 	parsed.Stream = false
 	parsed.MetadataUserID = ""
 	parsed.BodySessionID = ""
+	parsed.PromptCacheKey = ""
 	parsed.HasSystem = false
 	parsed.ThinkingEnabled = false
 	parsed.OutputEffort = ""
@@ -211,6 +216,20 @@ type gatewayRequestRootFields struct {
 	input          gjson.Result
 	contents       gjson.Result
 	geminiSysParts gjson.Result
+
+	promptCacheKey, promptCacheKeyCamel                 gjson.Result
+	metadataPromptCacheKey, metadataPromptCacheKeyCamel gjson.Result
+}
+
+func (f *gatewayRequestRootFields) promptCacheKeyValue() string {
+	for _, field := range [...]gjson.Result{f.promptCacheKey, f.promptCacheKeyCamel, f.metadataPromptCacheKey, f.metadataPromptCacheKeyCamel} {
+		if field.Type == gjson.String {
+			if value := strings.TrimSpace(field.Str); value != "" {
+				return value
+			}
+		}
+	}
+	return ""
 }
 
 // scanGatewayRequestRoot 用一次根对象遍历取出解析需要的全部字段。
@@ -235,9 +254,23 @@ func scanGatewayRequestRoot(body []byte) gatewayRequestRootFields {
 			if !f.maxTokens.Exists() {
 				f.maxTokens = value
 			}
+		case "prompt_cache_key":
+			if !f.promptCacheKey.Exists() {
+				f.promptCacheKey = value
+			}
+		case "promptCacheKey":
+			if !f.promptCacheKeyCamel.Exists() {
+				f.promptCacheKeyCamel = value
+			}
 		case "metadata":
 			if !f.metadataUID.Exists() {
 				f.metadataUID = value.Get("user_id")
+			}
+			if !f.metadataPromptCacheKey.Exists() {
+				f.metadataPromptCacheKey = value.Get("prompt_cache_key")
+			}
+			if !f.metadataPromptCacheKeyCamel.Exists() {
+				f.metadataPromptCacheKeyCamel = value.Get("promptCacheKey")
 			}
 		case "thinking":
 			if !f.thinkingType.Exists() {
@@ -327,6 +360,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 
 	bodyBytes := parsed.Body.Bytes()
 	if validate && !gjson.ValidBytes(bodyBytes) {
+		parsed.PromptCacheKey = ""
 		return DescribeInvalidJSON(bodyBytes)
 	}
 
@@ -368,6 +402,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 
 	parsed.MetadataUserID = strings.Clone(fields.metadataUID.String())
 	parsed.BodySessionID = extractBodySessionID(bodyBytes)
+	parsed.PromptCacheKey = strings.Clone(fields.promptCacheKeyValue())
 
 	thinkingType := fields.thinkingType.String()
 	parsed.ThinkingEnabled = thinkingType == "enabled" || thinkingType == "adaptive" || thinkingType == "between_tools" ||
@@ -422,6 +457,31 @@ func extractBodySessionID(body []byte) string {
 	return ""
 }
 
+var stickySessionHeaderNames = [...]string{
+	"X-Session-ID",
+	"Anthropic-Session-Id",
+	"X-Claude-Code-Session-Id",
+	"X-OpenCode-Session",
+	"X-Session-Affinity",
+	"X-Conversation-ID",
+	"Session-Id",
+	"session_id",
+	"conversation_id",
+}
+
+// ExplicitStickySessionIDFromHeaders returns the first non-blank session hint in header priority order.
+func ExplicitStickySessionIDFromHeaders(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	for _, name := range stickySessionHeaderNames {
+		if value := strings.TrimSpace(c.GetHeader(name)); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func refreshGatewayRequestRanges(parsed *ParsedRequest, protocol string) error {
 	return parseGatewayRequestBody(parsed, protocol, true)
 }
@@ -464,6 +524,7 @@ type ParsedRequest struct {
 	Stream          bool            // 是否为流式请求
 	MetadataUserID  string          // metadata.user_id（用于会话亲和）
 	BodySessionID   string          // body-provided stable session hint
+	PromptCacheKey  string          // explicit prompt cache key derived from the current body
 	HasSystem       bool            // 是否包含 system 字段（包含 null 也视为显式传入）
 	ThinkingEnabled bool            // 是否开启 thinking（部分平台会影响最终模型名）
 	OutputEffort    string          // output_config.effort（Claude API 的推理强度控制）
@@ -477,8 +538,10 @@ type ParsedRequest struct {
 
 	// ExplicitSessionID 客户端通过 HTTP 请求头（X-Session-ID / Anthropic-Session-Id）
 	// 显式传递的会话标识符。由 Handler 层设置，不从请求体解析，因此 ReplaceBody 后保留。
-	// 一旦非空，GenerateSessionHash 将以最高优先级用它作为粘性会话 key（混入 APIKeyID 隔离用户）。
+	// GenerateSessionHash 在支持显式会话的协议中按各自的优先级使用它。
 	ExplicitSessionID string
+	// StickySessionKey is the final account-selection key and survives ReplaceBody.
+	StickySessionKey string
 
 	protocol      string    // 当前 Body 的协议格式，用于 Body 替换后刷新 raw range
 	systemRange   jsonRange // system/systemInstruction.parts 的 raw JSON 范围，绑定 Body 当前内容

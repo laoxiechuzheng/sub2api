@@ -346,3 +346,47 @@ func TestNonKiroStickySession_IgnoresExplicitAndBodySessionHints(t *testing.T) {
 	require.Equal(t, base, svc.GenerateSessionHash(build("manual-session", "")))
 	require.Equal(t, base, svc.GenerateSessionHash(build("", "body-session")))
 }
+
+func TestKiroStickySession_OpenAICompatKeepsKiroHintPriority(t *testing.T) {
+	svc := &GatewayService{}
+	for _, protocol := range []string{"chat_completions", "responses"} {
+		t.Run(protocol, func(t *testing.T) {
+			const session = "123e4567-e89b-12d3-a456-426614174000"
+			body := []byte(`{"prompt_cache_key":"cache-key","conversation_id":"conversation",` +
+				`"metadata":{"user_id":"user_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2_account__session_` + session + `"}}`)
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), protocol)
+			require.NoError(t, err)
+			parsed.Group = kiroGroup()
+			parsed.SessionContext = &SessionContext{APIKeyID: 17}
+			parsed.ExplicitSessionID = "manual-session"
+			require.Equal(t, svc.hashContent("17|manual-session"), svc.GenerateSessionHash(parsed))
+			parsed.ExplicitSessionID = ""
+			require.Equal(t, session, svc.GenerateSessionHash(parsed))
+			parsed.MetadataUserID = ""
+			require.Equal(t, svc.hashContent("17|cache-key"), svc.GenerateSessionHash(parsed))
+		})
+	}
+}
+
+func TestKiroStickySession_ResponsesInputAutomaticAnchor(t *testing.T) {
+	svc := &GatewayService{}
+	const first = `{"model":"claude-sonnet-4-5","input":[{"role":"user","content":[{"type":"input_text","text":"first question"}]}]}`
+	const continued = `{"model":"claude-sonnet-4-5","input":[{"role":"user","content":[{"type":"input_text","text":"first question"}]},{"role":"assistant","content":[{"type":"output_text","text":"answer"}]},{"role":"user","content":"next question"}]}`
+	hash := func(t *testing.T, body string, apiKeyID int64, autoSticky bool) string {
+		t.Helper()
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), "responses")
+		require.NoError(t, err)
+		parsed.Group = &Group{Platform: PlatformKiro, KiroAutoStickyEnabled: autoSticky}
+		parsed.SessionContext = &SessionContext{APIKeyID: apiKeyID}
+		return svc.GenerateSessionHash(parsed)
+	}
+	t.Run("enabled", func(t *testing.T) {
+		firstHash := hash(t, first, 17, true)
+		require.NotEmpty(t, firstHash)
+		require.Equal(t, firstHash, hash(t, continued, 17, true))
+		require.NotEqual(t, firstHash, hash(t, first, 18, true))
+	})
+	t.Run("disabled", func(t *testing.T) {
+		require.Empty(t, hash(t, first, 17, false))
+	})
+}

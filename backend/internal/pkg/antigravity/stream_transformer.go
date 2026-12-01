@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 // BlockType 内容块类型
@@ -36,11 +38,23 @@ type StreamingProcessor struct {
 	usageMapHook      UsageMapHook
 
 	// 累计 usage
-	inputTokens       int
-	outputTokens      int
-	cacheReadTokens   int
-	imageOutputTokens int
-	hasContent        bool
+	rawPromptTokens     int
+	rawCandidatesTokens int
+	rawThoughtsTokens   int
+	rawCachedTokens     int
+	inputTokens         int
+	outputTokens        int
+	cacheReadTokens     int
+	imageOutputTokens   int
+	hasContent          bool
+}
+
+type geminiUsagePresence struct {
+	PromptTokenCount        *int                `json:"promptTokenCount"`
+	CandidatesTokenCount    *int                `json:"candidatesTokenCount"`
+	CachedContentTokenCount *int                `json:"cachedContentTokenCount"`
+	ThoughtsTokenCount      *int                `json:"thoughtsTokenCount"`
+	CandidatesTokensDetails []GeminiTokenDetail `json:"candidatesTokensDetails"`
 }
 
 // NewStreamingProcessor 创建流式响应处理器
@@ -87,6 +101,7 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 
 	// 解包 v1internal 响应
 	var v1Resp V1InternalResponse
+	usagePath := "response.usageMetadata"
 	var envelope struct {
 		Response json.RawMessage `json:"response"`
 	}
@@ -103,29 +118,24 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 		v1Resp.Response = directResp
 		v1Resp.ResponseID = directResp.ResponseID
 		v1Resp.ModelVersion = directResp.ModelVersion
+		usagePath = "usageMetadata"
 	} else if err := json.Unmarshal([]byte(data), &v1Resp); err != nil {
 		return nil
 	}
 
 	geminiResp := &v1Resp.Response
+	if rawUsage := gjson.Get(data, usagePath); rawUsage.IsObject() {
+		var usage geminiUsagePresence
+		if err := json.Unmarshal([]byte(rawUsage.Raw), &usage); err == nil {
+			p.applyUsageMetadata(usage)
+		}
+	}
 
 	var result bytes.Buffer
 
 	// 发送 message_start
 	if !p.messageStartSent {
 		_, _ = result.Write(p.emitMessageStart(&v1Resp))
-	}
-
-	// 更新 usage
-	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
-	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
-	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
-	if geminiResp.UsageMetadata != nil {
-		cached := geminiResp.UsageMetadata.CachedContentTokenCount
-		p.inputTokens = max(geminiResp.UsageMetadata.PromptTokenCount-cached, 0)
-		p.outputTokens = geminiResp.UsageMetadata.CandidatesTokenCount + geminiResp.UsageMetadata.ThoughtsTokenCount
-		p.cacheReadTokens = cached
-		p.imageOutputTokens = geminiResp.UsageMetadata.ImageOutputTokens()
 	}
 
 	// 处理 parts
@@ -158,19 +168,55 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 	return result.Bytes()
 }
 
-// Finish 结束处理，返回最终事件和用量。
-// 若整个流未收到任何可解析的上游数据（messageStartSent == false），
-// 则不补发任何结束事件，防止客户端收到没有 message_start 的残缺流。
-func (p *StreamingProcessor) Finish() ([]byte, *ClaudeUsage) {
-	usage := &ClaudeUsage{
+func (p *StreamingProcessor) applyUsageMetadata(usage geminiUsagePresence) {
+	hasImage := false
+	for _, detail := range usage.CandidatesTokensDetails {
+		if detail.Modality == "IMAGE" {
+			p.imageOutputTokens = detail.TokenCount
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage && usage.PromptTokenCount == nil && usage.CandidatesTokenCount == nil &&
+		usage.ThoughtsTokenCount == nil && usage.CachedContentTokenCount == nil {
+		return
+	}
+	if usage.PromptTokenCount != nil {
+		p.rawPromptTokens = *usage.PromptTokenCount
+	}
+	if usage.CandidatesTokenCount != nil {
+		p.rawCandidatesTokens = *usage.CandidatesTokenCount
+	}
+	if usage.ThoughtsTokenCount != nil {
+		p.rawThoughtsTokens = *usage.ThoughtsTokenCount
+	}
+	if usage.CachedContentTokenCount != nil {
+		p.rawCachedTokens = *usage.CachedContentTokenCount
+	}
+
+	// Gemini reports cached tokens as part of the prompt total.
+	p.inputTokens = max(p.rawPromptTokens-p.rawCachedTokens, 0)
+	p.outputTokens = p.rawCandidatesTokens + p.rawThoughtsTokens
+	p.cacheReadTokens = p.rawCachedTokens
+}
+
+func (p *StreamingProcessor) usage() ClaudeUsage {
+	return ClaudeUsage{
 		InputTokens:          p.inputTokens,
 		OutputTokens:         p.outputTokens,
 		CacheReadInputTokens: p.cacheReadTokens,
 		ImageOutputTokens:    p.imageOutputTokens,
 	}
+}
+
+// Finish 结束处理，返回最终事件和用量。
+// 若整个流未收到任何可解析的上游数据（messageStartSent == false），
+// 则不补发任何结束事件，防止客户端收到没有 message_start 的残缺流。
+func (p *StreamingProcessor) Finish() ([]byte, *ClaudeUsage) {
+	usage := p.usage()
 
 	if !p.messageStartSent {
-		return nil, usage
+		return nil, &usage
 	}
 
 	var result bytes.Buffer
@@ -178,7 +224,7 @@ func (p *StreamingProcessor) Finish() ([]byte, *ClaudeUsage) {
 		_, _ = result.Write(p.emitFinish(""))
 	}
 
-	return result.Bytes(), usage
+	return result.Bytes(), &usage
 }
 
 // MessageStartSent 报告流中是否已发出过 message_start 事件（即是否收到过有效的上游数据）
@@ -197,14 +243,7 @@ func (p *StreamingProcessor) emitMessageStart(v1Resp *V1InternalResponse) []byte
 		return nil
 	}
 
-	usage := ClaudeUsage{}
-	if v1Resp.Response.UsageMetadata != nil {
-		cached := v1Resp.Response.UsageMetadata.CachedContentTokenCount
-		usage.InputTokens = max(v1Resp.Response.UsageMetadata.PromptTokenCount-cached, 0)
-		usage.OutputTokens = v1Resp.Response.UsageMetadata.CandidatesTokenCount + v1Resp.Response.UsageMetadata.ThoughtsTokenCount
-		usage.CacheReadInputTokens = cached
-		usage.ImageOutputTokens = v1Resp.Response.UsageMetadata.ImageOutputTokens()
-	}
+	usage := p.usage()
 
 	responseID := v1Resp.ResponseID
 	if responseID == "" {
@@ -539,12 +578,7 @@ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 		stopReason = "max_tokens"
 	}
 
-	usage := ClaudeUsage{
-		InputTokens:          p.inputTokens,
-		OutputTokens:         p.outputTokens,
-		CacheReadInputTokens: p.cacheReadTokens,
-		ImageOutputTokens:    p.imageOutputTokens,
-	}
+	usage := p.usage()
 
 	var usageValue any = usage
 	if p.usageMapHook != nil {

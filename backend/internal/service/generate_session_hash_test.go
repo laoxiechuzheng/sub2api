@@ -4,6 +4,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -81,6 +82,106 @@ func TestGenerateSessionHash_NilParsedRequest(t *testing.T) {
 func TestGenerateSessionHash_EmptyRequest(t *testing.T) {
 	svc := &GatewayService{}
 	require.Empty(t, svc.GenerateSessionHash(&ParsedRequest{}))
+}
+
+func TestGenerateSessionHash_OpenAICompatHintPriority(t *testing.T) {
+	svc := &GatewayService{}
+	for _, protocol := range []struct{ name, field, textType string }{
+		{"chat_completions", "messages", "text"},
+		{"responses", "input", "input_text"},
+	} {
+		t.Run(protocol.name, func(t *testing.T) {
+			const cache = `,"prompt_cache_key":" shared-hint "`
+			const body = `,"conversation_id":"shared-hint"`
+			const header = "shared-hint"
+			const markedText = "Stable instructions"
+			hash := func(t *testing.T, apiKeyID int64, hints, explicit, user, marked string) string {
+				t.Helper()
+				requestBody := fmt.Sprintf(`{%q:[%s{"role":"user","content":%q}]%s}`, protocol.field, marked, user, hints)
+				parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(requestBody)), protocol.name)
+				require.NoError(t, err)
+				parsed.ExplicitSessionID = explicit
+				parsed.SessionContext = &SessionContext{APIKeyID: apiKeyID}
+				return svc.GenerateSessionHash(parsed)
+			}
+			marked := `{"role":"developer","cache_control":{"type":"ephemeral"},"content":"` + markedText + `"},`
+			t.Run("explicit hints use distinct namespaces and API keys", func(t *testing.T) {
+				for _, tc := range []struct{ source, hints, explicit, weakerHints, weakerHeader string }{
+					{"pck", cache, "", body, header},
+					{"hdr", "", header, body, ""},
+					{"body", body, "", "", ""},
+				} {
+					t.Run(tc.source, func(t *testing.T) {
+						want := svc.hashContent("17|" + tc.source + "|shared-hint")
+						require.Equal(t, want, hash(t, 17, tc.hints, tc.explicit, "first", ""))
+						require.Equal(t, want, hash(t, 17, tc.hints+tc.weakerHints, tc.explicit+tc.weakerHeader, "other", marked))
+						require.NotEqual(t, want, hash(t, 18, tc.hints, tc.explicit, "first", ""))
+					})
+				}
+			})
+			t.Run("parseable metadata remains highest priority", func(t *testing.T) {
+				const session = "123e4567-e89b-12d3-a456-426614174000"
+				metadata := `,"metadata":{"user_id":"user_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2_account__session_` + session + `"}`
+				require.Equal(t, session, hash(t, 17, cache+body+metadata, header, "first", marked))
+				require.Equal(t, svc.hashContent("17|pck|shared-hint"), hash(t, 17, cache+`,"metadata":{"user_id":"not-a-session"}`, header, "first", marked))
+			})
+			t.Run("marked string or array keeps hash stable as user changes", func(t *testing.T) {
+				array := fmt.Sprintf(`{"role":"developer","cache_control":{"type":"ephemeral"},"content":[{"type":%q,"text":%q}]},`, protocol.textType, markedText)
+				want := svc.hashContent(markedText)
+				for _, mark := range []string{marked, array} {
+					require.Equal(t, want, hash(t, 17, "", "", "first", mark))
+					require.Equal(t, want, hash(t, 17, "", "", "other", mark))
+				}
+				require.NotEqual(t, hash(t, 17, "", "", "first", ""), hash(t, 17, "", "", "other", ""))
+			})
+		})
+	}
+}
+
+func TestGenerateSessionHash_PromptCacheKeyParsingAndBodyReplacement(t *testing.T) {
+	svc := &GatewayService{}
+	cases := []struct{ name, body, key string }{
+		{"root snake before every alias", `{"metadata":{"prompt_cache_key":"nested","promptCacheKey":"nested-camel"},"promptCacheKey":"camel","prompt_cache_key":"  root  "}`, "root"},
+		{"root camel before nested snake", `{"metadata":{"prompt_cache_key":"nested"},"promptCacheKey":" camel ","prompt_cache_key":false}`, "camel"},
+		{"nested snake before nested camel", `{"metadata":{"promptCacheKey":"nested-camel","prompt_cache_key":" nested "},"prompt_cache_key":"  "}`, "nested"},
+		{"nested camel fallback", `{"metadata":{"promptCacheKey":" nested-camel "}}`, "nested-camel"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(tc.body)), "chat_completions")
+			require.NoError(t, err)
+			parsed.SessionContext = &SessionContext{APIKeyID: 17}
+			want := svc.hashContent("17|pck|" + tc.key)
+			require.Equal(t, want, svc.GenerateSessionHash(parsed))
+			parsed.StickySessionKey = want
+			parsed.PromptCacheKey = "attempt-override"
+			clone, err := parsed.CloneForBody(parsed.Body.Bytes())
+			require.NoError(t, err)
+			require.Equal(t, want, svc.GenerateSessionHash(clone))
+			require.Equal(t, want, clone.StickySessionKey)
+			require.NoError(t, parsed.ReplaceBody([]byte(`{"conversation_id":"next"}`)))
+			require.Equal(t, svc.hashContent("17|body|next"), svc.GenerateSessionHash(parsed))
+			require.Equal(t, want, parsed.StickySessionKey)
+		})
+	}
+}
+
+func TestGenerateSessionHash_ResponsesBlockCacheControlUsesInputText(t *testing.T) {
+	svc := &GatewayService{}
+	const marked = `{"role":"developer","content":[{"type":"input_text","text":"Stable instructions","cache_control":{"type":"ephemeral"}}]},`
+	for _, tc := range []struct{ name, prefix string }{
+		{"marked input_text", ""},
+		{"skip earlier marked item with no text", `{"role":"developer","content":[{"type":"input_text","text":"","cache_control":{"type":"ephemeral"}}]},`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &SessionContext{APIKeyID: 17}
+			for _, user := range []string{"first question", "second question"} {
+				body := fmt.Sprintf(`{"input":[%s%s{"role":"user","content":%q}]}`, tc.prefix, marked, user)
+				parsed := mustParseResponsesSessionHashRequest(t, body, ctx)
+				require.Equal(t, svc.hashContent("Stable instructions"), svc.GenerateSessionHash(parsed))
+			}
+		})
+	}
 }
 
 func TestGenerateSessionHash_MetadataHasHighestPriority(t *testing.T) {

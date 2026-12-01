@@ -39,28 +39,8 @@ const gatewayCompatibilityMetricsLogInterval = 1024
 
 var gatewayCompatibilityMetricsLogCounter atomic.Uint64
 
-var stickySessionHeaderNames = []string{
-	"X-Session-ID",
-	"Anthropic-Session-Id",
-	"X-Claude-Code-Session-Id",
-	"X-OpenCode-Session",
-	"X-Session-Affinity",
-	"X-Conversation-ID",
-	"Session-Id",
-	"session_id",
-	"conversation_id",
-}
-
 func explicitStickySessionIDFromHeaders(c *gin.Context) string {
-	if c == nil {
-		return ""
-	}
-	for _, name := range stickySessionHeaderNames {
-		if value := strings.TrimSpace(c.GetHeader(name)); value != "" {
-			return value
-		}
-	}
-	return ""
+	return service.ExplicitStickySessionIDFromHeaders(c)
 }
 
 // GatewayHandler handles API gateway requests

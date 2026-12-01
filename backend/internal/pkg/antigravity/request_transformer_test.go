@@ -9,6 +9,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGenerateStableSessionIDPreservesLegacyUserTextSeed(t *testing.T) {
+	contents := []GeminiContent{
+		{Role: "model", Parts: []GeminiPart{{Text: "ignored model text"}}},
+		{Role: "user", Parts: []GeminiPart{{}, {Text: "ignored non-first part"}}},
+		{Role: "user", Parts: []GeminiPart{{Text: "hello"}, {Text: "ignored extra part"}}},
+		{Role: "user", Parts: []GeminiPart{{Text: "ignored later turn"}}},
+	}
+	require.Equal(t, "-3238736544897475342", generateStableSessionID(contents))
+	require.Regexp(t, `^-\d+$`, generateStableSessionID(nil))
+}
+
 // TestBuildParts_ThinkingBlockWithoutSignature 测试thinking block无signature时的处理
 func TestBuildParts_ThinkingBlockWithoutSignature(t *testing.T) {
 	tests := []struct {

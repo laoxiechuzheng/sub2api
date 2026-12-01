@@ -1039,11 +1039,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
 			observeGeminiImageOutputs(c, collectedBytes)
 			claudeResp, usageObj2 := convertGeminiToClaudeMessage(collected, originalModel, collectedBytes, false)
-			c.JSON(http.StatusOK, claudeResp)
 			usage = usageObj2
-			if usageObj != nil && (usageObj.InputTokens > 0 || usageObj.OutputTokens > 0) {
+			if usageObj != nil {
 				usage = usageObj
+				claudeResp["usage"] = geminiClaudeUsageMap(usage)
 			}
+			c.JSON(http.StatusOK, claudeResp)
 		} else {
 			usage, err = s.handleNonStreamingResponse(c, resp, originalModel)
 			if err != nil {
@@ -2212,6 +2213,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 	var firstTokenMs *int
 	var usage ClaudeUsage
+	var usageAcc geminiUsageAccumulator
 	finishReason := ""
 	sawToolUse := false
 
@@ -2451,7 +2453,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			}
 		}
 
-		if u := extractGeminiUsage(unwrappedBytes); u != nil {
+		if u, ok := usageAcc.Observe(unwrappedBytes); ok {
 			usage = *u
 		}
 
@@ -2484,6 +2486,9 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	}
 	if usage.InputTokens > 0 {
 		usageObj["input_tokens"] = usage.InputTokens
+	}
+	if usage.CacheReadInputTokens > 0 {
+		usageObj["cache_read_input_tokens"] = usage.CacheReadInputTokens
 	}
 	writeSSE(c.Writer, "message_delta", map[string]any{
 		"type": "message_delta",
@@ -2580,6 +2585,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 	var last map[string]any
 	var lastWithParts map[string]any
 	var collectedTextParts []string // Collect all text parts for aggregation
+	var usageAcc geminiUsageAccumulator
 	usage := &ClaudeUsage{}
 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
 
@@ -2619,7 +2625,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 					}
 					if parsed != nil {
 						last = parsed
-						if u := extractGeminiUsage(rawBytes); u != nil {
+						if u, ok := usageAcc.Observe(rawBytes); ok {
 							usage = u
 						}
 						if parts := extractGeminiParts(parsed); len(parts) > 0 {
@@ -2906,6 +2912,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	}
 
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	var usageAcc geminiUsageAccumulator
 	usage := &ClaudeUsage{}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -2948,7 +2955,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 					if sig, ok := detectGeminiResponseSignal(rawBytes); ok && sig.Kind > best.Kind {
 						best = sig
 					}
-					if u := extractGeminiUsage(rawBytes); u != nil {
+					if u, ok := usageAcc.Observe(rawBytes); ok {
 						usage = u
 					}
 					observer.ObserveGemini(rawBytes)
@@ -3076,13 +3083,21 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 		"content":       contentBlocks,
 		"stop_reason":   stopReason,
 		"stop_sequence": nil,
-		"usage": map[string]any{
-			"input_tokens":  usage.InputTokens,
-			"output_tokens": usage.OutputTokens,
-		},
+		"usage":         geminiClaudeUsageMap(usage),
 	}
 
 	return resp, usage
+}
+
+func geminiClaudeUsageMap(usage *ClaudeUsage) map[string]any {
+	usageMap := map[string]any{
+		"input_tokens":  usage.InputTokens,
+		"output_tokens": usage.OutputTokens,
+	}
+	if usage.CacheReadInputTokens > 0 {
+		usageMap["cache_read_input_tokens"] = usage.CacheReadInputTokens
+	}
+	return usageMap
 }
 
 func isGeminiInlineImageMIMEType(mimeType string) bool {
@@ -3102,46 +3117,57 @@ func isValidBase64(data string) bool {
 	return err == nil
 }
 
-func extractGeminiUsage(data []byte) *ClaudeUsage {
+type geminiUsageAccumulator struct {
+	promptTokens     int
+	candidatesTokens int
+	thoughtsTokens   int
+	cachedTokens     int
+	imageTokens      int
+}
+
+func (a *geminiUsageAccumulator) Observe(data []byte) (*ClaudeUsage, bool) {
 	usage := gjson.GetBytes(data, "usageMetadata")
 	if !usage.IsObject() {
-		return nil
+		return nil, false
 	}
-	prompt := usage.Get("promptTokenCount")
-	cand := usage.Get("candidatesTokenCount")
-	cached := usage.Get("cachedContentTokenCount")
-	thoughts := usage.Get("thoughtsTokenCount")
-
-	// 从 candidatesTokensDetails 提取 IMAGE 模态 token 数
-	var imageTokens gjson.Result
-	candidateDetails := usage.Get("candidatesTokensDetails")
-	if candidateDetails.Exists() {
-		candidateDetails.ForEach(func(_, detail gjson.Result) bool {
-			if detail.Get("modality").String() == "IMAGE" {
-				imageTokens = detail.Get("tokenCount")
-				return false
-			}
-			return true
-		})
+	updated := false
+	setCounter := func(counter *int, value gjson.Result) {
+		if value.Exists() && value.Type != gjson.Null {
+			*counter = int(value.Int())
+			updated = true
+		}
 	}
+	setCounter(&a.promptTokens, usage.Get("promptTokenCount"))
+	setCounter(&a.candidatesTokens, usage.Get("candidatesTokenCount"))
+	setCounter(&a.cachedTokens, usage.Get("cachedContentTokenCount"))
+	setCounter(&a.thoughtsTokens, usage.Get("thoughtsTokenCount"))
+	usage.Get("candidatesTokensDetails").ForEach(func(_, detail gjson.Result) bool {
+		if detail.Get("modality").String() == "IMAGE" {
+			setCounter(&a.imageTokens, detail.Get("tokenCount"))
+			return false
+		}
+		return true
+	})
 
-	// A frame without usage counters must not replace usage already seen in the stream.
-	// Explicit zeroes are valid counters.
-	if prompt.Type == gjson.Null && cand.Type == gjson.Null && cached.Type == gjson.Null &&
-		thoughts.Type == gjson.Null && imageTokens.Type == gjson.Null {
-		return nil
+	if !updated {
+		return nil, false
 	}
 
 	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
 	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
 	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
-	cacheReadTokens := int(cached.Int())
 	return &ClaudeUsage{
-		InputTokens:          max(int(prompt.Int())-cacheReadTokens, 0),
-		OutputTokens:         int(cand.Int() + thoughts.Int()),
-		CacheReadInputTokens: cacheReadTokens,
-		ImageOutputTokens:    int(imageTokens.Int()),
-	}
+		InputTokens:          max(a.promptTokens-a.cachedTokens, 0),
+		OutputTokens:         a.candidatesTokens + a.thoughtsTokens,
+		CacheReadInputTokens: a.cachedTokens,
+		ImageOutputTokens:    a.imageTokens,
+	}, true
+}
+
+func extractGeminiUsage(data []byte) *ClaudeUsage {
+	var acc geminiUsageAccumulator
+	usage, _ := acc.Observe(data)
+	return usage
 }
 
 func asInt(v any) (int, bool) {
