@@ -2,6 +2,7 @@ package routes
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -252,6 +256,118 @@ func TestCompositeFallbackSkipsFinalFailures(t *testing.T) {
 			recorder := serveCompositeFallback(router, "/v1/responses", `{"model":"gpt-6.1-sol"}`)
 			require.Len(t, *calls, 1)
 			require.Equal(t, tt.status, recorder.Code)
+		})
+	}
+}
+
+type compositeModerationAccounts struct {
+	service.AccountRepository
+	accounts []service.Account
+}
+
+func (r compositeModerationAccounts) ListSchedulableByPlatform(context.Context, string) ([]service.Account, error) {
+	return r.accounts, nil
+}
+
+func (r compositeModerationAccounts) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	for _, account := range r.accounts {
+		if account.ID == id {
+			return &account, nil
+		}
+	}
+	return nil, service.ErrNoAvailableAccounts
+}
+
+type compositeModerationLogRepo struct {
+	service.ContentModerationRepository
+}
+
+func (compositeModerationLogRepo) CreateLog(context.Context, *service.ContentModerationLog) error {
+	return nil
+}
+
+func (compositeModerationLogRepo) CountFlaggedByUserSince(context.Context, int64, time.Time, bool) (int, error) {
+	return 0, nil
+}
+
+type compositeModerationUpstream struct {
+	service.HTTPUpstream
+	accountIDs []int64
+}
+
+func (u *compositeModerationUpstream) Do(_ *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+	u.accountIDs = append(u.accountIDs, accountID)
+	return &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"excluded upstream failed"}}`)),
+	}, nil
+}
+
+func TestCompositeFallbackStopsAfterDeferredModerationRejection(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+	}{
+		{name: "forbidden", status: http.StatusForbidden},
+		{name: "fail_closed_503", status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const excludedAccountID int64 = 101
+			settings := &channelMonitorRouteSettingRepoStub{values: map[string]string{
+				service.SettingKeyRiskControlEnabled: "true",
+				service.SettingKeyContentModerationConfig: fmt.Sprintf(`{
+					"enabled":true,"mode":"pre_block","all_groups":true,
+					"keyword_blocking_mode":"keyword_only","blocked_keywords":["risky-secret"],
+					"excluded_account_ids":[%d],"block_status":%d,"block_message":"local policy denied",
+					"email_on_hit":false,"auto_ban_enabled":false
+				}`, excludedAccountID, tt.status),
+			}}
+			modSvc := service.NewContentModerationService(settings, compositeModerationLogRepo{}, nil, nil, nil, nil, nil, nil)
+			t.Cleanup(modSvc.Stop)
+			excluded := service.Account{
+				ID: excludedAccountID, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+				Credentials: map[string]any{"api_key": "fixture-only", "base_url": "https://upstream.example.invalid", "api_protocol": service.APIProtocolResponses},
+			}
+			normal := excluded
+			normal.ID, normal.Priority = 202, 1
+			upstream := &compositeModerationUpstream{}
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			repo := compositeModerationAccounts{accounts: []service.Account{excluded, normal}}
+			gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+				service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+			h := handler.NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing,
+				service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, modSvc, nil, cfg)
+
+			route := compositeFallbackRoute(service.CompositeRouteFallback{UpstreamModel: "gpt-5.3"})
+			route.UpstreamModel = "gpt-5.4"
+			var retryable bool
+			var calls *[]compositeFallbackCall
+			router, calls := newCompositeFallbackRouter(t, route, func(c *gin.Context, attempt int) {
+				if attempt != 0 {
+					c.JSON(http.StatusOK, gin.H{"unexpected_backup": true})
+					return
+				}
+				apiKey, ok := servermiddleware.GetAPIKeyFromContext(c)
+				require.True(t, ok)
+				apiKey.User = &service.User{ID: 303, Status: service.StatusActive}
+				c.Set(string(servermiddleware.ContextKeyUser), servermiddleware.AuthSubject{UserID: apiKey.User.ID})
+				c.Request.Body = io.NopCloser(strings.NewReader((*calls)[attempt].body))
+				h.Responses(c)
+				require.True(t, service.HasOpsUpstreamFailure(c))
+				require.Equal(t, tt.status, c.Writer.Status())
+				retryable = compositeFallbackRetryable(c, c.Request, compositeFallbackOutcome{Failed: true, Status: c.Writer.Status()}, (*calls)[attempt].trace)
+			})
+
+			rec := serveCompositeFallback(router, "/v1/responses", `{"model":"gpt-6.1-sol","input":"risky-secret"}`)
+			assert.False(t, retryable, "deferred policy rejection must end the current request")
+			assert.Len(t, *calls, 1, "the backup target must not run")
+			assert.Equal(t, tt.status, rec.Code)
+			assert.Equal(t, "content_policy_violation", gjson.Get(rec.Body.String(), "error.type").String())
+			assert.Equal(t, []int64{excludedAccountID}, upstream.accountIDs)
 		})
 	}
 }

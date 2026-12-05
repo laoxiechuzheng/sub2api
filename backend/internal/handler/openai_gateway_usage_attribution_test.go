@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -48,6 +50,7 @@ func (r *usageAttributionRepo) Create(ctx context.Context, log *service.UsageLog
 type usageAttributionUpstream struct {
 	service.HTTPUpstream
 	body    string
+	readErr error
 	calls   atomic.Int32
 	account *service.Account
 }
@@ -71,7 +74,11 @@ func (r *usageAttributionBillingRepo) Apply(_ context.Context, cmd *service.Usag
 
 func (u *usageAttributionUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.calls.Add(1)
-	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"upstream-attribution"}}, Body: io.NopCloser(strings.NewReader(u.body))}, nil
+	var body io.Reader = strings.NewReader(u.body)
+	if u.readErr != nil {
+		body = io.MultiReader(body, iotest.ErrReader(u.readErr))
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"upstream-attribution"}}, Body: io.NopCloser(body)}, nil
 }
 
 func newUsageAttributionHandler(t *testing.T, upstream *usageAttributionUpstream, pool *service.UsageRecordWorkerPool, endpoint string, passthrough bool) (*OpenAIGatewayHandler, *gin.Context, *httptest.ResponseRecorder, *usageAttributionRepo, *service.CompositeRouteTrace) {
@@ -270,6 +277,33 @@ func TestOpenAIUsagePartialBeforeOutputIsTerminal(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestOpenAIUsagePartialBeforeConnectionResetBilledOnce(t *testing.T) {
+	upstream := &usageAttributionUpstream{
+		body: "event: response.created\n" +
+			`data: {"type":"response.created","response":{"id":"resp_partial_reset","status":"in_progress","usage":{"input_tokens":11,"output_tokens":0}}}` + "\n\n",
+		readErr: syscall.ECONNRESET,
+	}
+	h, c, rec, repo, trace := newUsageAttributionHandler(t, upstream, nil, "responses", false)
+	h.cfg.RunMode = config.RunModeStandard
+	preflightBilling := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, h.cfg, nil)
+	t.Cleanup(preflightBilling.Stop)
+	h.billingCacheService = preflightBilling
+
+	h.Responses(c)
+
+	require.EqualValues(t, 1, upstream.calls.Load(), rec.Body.String())
+	require.True(t, trace.UsageCommitted())
+	got := waitUsageAttribution(t, repo)
+	require.Equal(t, 11, got.log.InputTokens)
+	require.Zero(t, got.log.OutputTokens)
+	require.InDelta(t, 11*2e-6, got.log.ActualCost, 1e-12)
+	require.EqualValues(t, 1, repo.calls.Load())
+	repo.billing.mu.Lock()
+	defer repo.billing.mu.Unlock()
+	require.Len(t, repo.billing.commands, 1)
+	require.InDelta(t, 100-11*2e-6, repo.billing.balance, 1e-12)
 }
 
 func TestOpenAIUsageImageCacheOnlyPartialErrorIsTerminal(t *testing.T) {

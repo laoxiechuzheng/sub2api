@@ -148,17 +148,31 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 			}
 		}
 	}
+	ensureMaxTokensAboveThinkingBudget(out)
 
 	return out, nil
 }
 
 // defaultMaxTokens 是客户端未指定 max_output_tokens 时的兜底 max_tokens。
 //
-// Anthropic 要求必须提供 max_tokens。原来的 8192 对开启 thinking 的模型偏小：
-// reasoning 会把这段预算吃掉，客户端只看到
-// incomplete_details.reason=max_output_tokens 的截断。这里对所有模型统一用
-// 81920；客户端显式传入 max_output_tokens 时仍以客户端值为准。
+// 81920 为 thinking 和可见输出留出空间。显式上限在启用 thinking 且
+// 不大于 thinking 预算时会被抬高。
 const defaultMaxTokens = 81920
+
+// thinkingBudgetMaxTokensPadding is the room left above budget_tokens when
+// max_tokens has to be raised; same value as antigravity.MaxTokensBudgetPadding.
+const thinkingBudgetMaxTokensPadding = 1000
+
+// ensureMaxTokensAboveThinkingBudget keeps an enabled thinking budget valid.
+// Anthropic requires max_tokens to exceed thinking.budget_tokens.
+func ensureMaxTokensAboveThinkingBudget(out *AnthropicRequest) {
+	if out == nil || out.Thinking == nil || out.Thinking.Type != "enabled" {
+		return
+	}
+	if budget := out.Thinking.BudgetTokens; budget > 0 && out.MaxTokens <= budget {
+		out.MaxTokens = budget + thinkingBudgetMaxTokensPadding
+	}
+}
 
 // defaultThinkingBudget returns a sensible thinking budget based on effort level.
 func defaultThinkingBudget(effort string) int {

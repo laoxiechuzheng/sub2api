@@ -815,6 +815,11 @@ type UpstreamFailoverError struct {
 	StreamFailedFrame        *OpenAIStreamFailedFrame // 触发本次 failover 的流内 failed/error 帧；耗尽时用于错误透传规则匹配
 
 	anthropicPoolHTTPResponse bool // A real HTTP response from an Anthropic API-key pool.
+
+	// ConnectionResetBeforeOutput marks a connection reset/EOF observed after the
+	// upstream connection was established and before visible output reached the
+	// client. The forwarder can replay a still-eligible request on the same account.
+	ConnectionResetBeforeOutput bool
 }
 
 func (e *UpstreamFailoverError) Error() string {

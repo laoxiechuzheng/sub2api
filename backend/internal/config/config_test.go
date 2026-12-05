@@ -110,6 +110,31 @@ func TestLoadRequestBodyMemoryBudget(t *testing.T) {
 	})
 }
 
+func TestLoadGatewayRetryAfterMaxSeconds(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		yaml string
+		env  string
+		want int
+	}{
+		{name: "legacy YAML uses default", yaml: "  max_body_size: 268435456\n", want: 300},
+		{name: "empty environment preserves YAML", yaml: "  retry_after_max_seconds: 120\n", want: 120},
+		{name: "positive environment overrides YAML", yaml: "  retry_after_max_seconds: 120\n", env: "60", want: 60},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			configFile := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configFile, []byte("gateway:\n"+tt.yaml), 0o600))
+			t.Setenv("CONFIG_FILE", configFile)
+			t.Setenv("GATEWAY_RETRY_AFTER_MAX_SECONDS", tt.env)
+
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tt.want, cfg.Gateway.RetryAfterMaxSeconds)
+		})
+	}
+}
+
 func TestLoadConcurrencyStartupCleanup(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
