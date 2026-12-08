@@ -2,20 +2,24 @@ package repository
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/requestdiagnostic"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -390,4 +394,77 @@ func TestHTTPUpstreamDiagnosticWithoutCaptureIsExactPassThrough(t *testing.T) {
 	require.Zero(t, getBodyCalls)
 	require.Zero(t, body.reads)
 	require.NoError(t, resp.Body.Close())
+}
+
+func TestHTTPUpstreamDiagnosticCapturesJSONBeforeGzipOnRedirect(t *testing.T) {
+	body := strings.Replace(gzipRepeatableJSON(), `{"model"`, `{"api_key":"fixture-gzip-secret","model"`, 1)
+	for _, withTLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", withTLS), func(t *testing.T) {
+			var wireRequests atomic.Int32
+			handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				wireRequests.Add(1)
+				if !assert.Equal(t, "gzip", req.Header.Get("Content-Encoding")) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				reader, err := gzip.NewReader(req.Body)
+				if !assert.NoError(t, err) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer func() { _ = reader.Close() }()
+				raw, err := io.ReadAll(reader)
+				assert.NoError(t, err)
+				assert.Equal(t, body, string(raw))
+				if req.URL.Path == "/first" {
+					http.Redirect(w, req, "/second", http.StatusTemporaryRedirect)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"usage":{"output_tokens":3}}`)
+			})
+			srv := httptest.NewUnstartedServer(handler)
+			if withTLS {
+				srv.StartTLS()
+			} else {
+				srv.Start()
+			}
+			defer srv.Close()
+			capture, ready := newUpstreamDiagnosticCapture(1 << 20)
+			ctx := requestdiagnostic.WithCapture(context.Background(), capture)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/first", strings.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			cfg := newGzipTestService(req.URL.Hostname()).cfg
+			svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+			var resp *http.Response
+			if withTLS {
+				profile := &tlsfingerprint.Profile{Name: "diagnostic-gzip"}
+				entry, entryErr := svc.getClientEntryWithTLS("", 1, 1, profile, service.HTTPUpstreamProfileDefault, false, true)
+				require.NoError(t, entryErr)
+				// Trust the local server certificate through the fixture's client.
+				entry.client = srv.Client()
+				resp, err = svc.DoWithTLS(req, "", 1, 1, profile)
+			} else {
+				resp, err = svc.Do(req, "", 1, 1)
+			}
+			require.NoError(t, err)
+			_, err = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.EqualValues(t, 2, wireRequests.Load())
+			require.Empty(t, req.Header.Get("Content-Encoding"), "shared request remains unencoded")
+
+			snapshot := finishUpstreamDiagnosticCapture(t, capture, ready)
+			require.Len(t, snapshot.Attempts, 2)
+			for i, path := range []string{"/first", "/second"} {
+				attempt := snapshot.Attempts[i]
+				require.Equal(t, srv.URL+path, attempt.Endpoint)
+				require.Equal(t, "glm-5.3", attempt.Model)
+				require.Equal(t, "end", gjson.Get(attempt.Body.Content, "messages.800.content").String())
+				require.NotContains(t, attempt.Body.Content, "fixture-gzip-secret")
+			}
+		})
+	}
 }

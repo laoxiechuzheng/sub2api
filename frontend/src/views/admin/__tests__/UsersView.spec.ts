@@ -414,7 +414,7 @@ describe('admin UsersView', () => {
     expect(wrapper.text()).toContain('admin.users.columns.usageKiro')
   })
 
-  it('clears usage current-page sort when switching to last_used_at server sort', async () => {
+  it('requests global usage sorting and clears it when switching to last_used_at', async () => {
     vi.useFakeTimers()
     localStorage.setItem('user-column-settings-version', '3')
     localStorage.setItem(
@@ -491,7 +491,11 @@ describe('admin UsersView', () => {
     await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.get('[data-test="row-order"]').text()).toBe('usage-first@example.com,last-used-first@example.com')
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today', sort_order: 'desc' }), expect.any(Object))
+    // Keep server order even when the asynchronously loaded page costs disagree.
+    await vi.advanceTimersByTimeAsync(50)
+    await flushPromises()
+    expect(wrapper.get('[data-test="row-order"]').text()).toBe('last-used-first@example.com,usage-first@example.com')
     expect(localStorage.getItem('admin-users-usage-sort')).toContain('"key":"usage"')
 
     await wrapper.get('[data-test="sort-last-used"]').trigger('click')
@@ -508,6 +512,74 @@ describe('admin UsersView', () => {
       }),
       expect.any(Object)
     )
+  })
+
+  it('retains restored platform usage sorting across pages and resets the page on sort changes', async () => {
+    localStorage.setItem('user-column-settings-version', '3')
+    localStorage.setItem('user-hidden-columns', JSON.stringify(['balance_platform_quota', 'usage_anthropic', 'usage_openai', 'usage_gemini', 'usage_antigravity']))
+    localStorage.setItem('admin-users-usage-sort', JSON.stringify({ key: 'usage_openai', metric: 'total', order: 'asc' }))
+    listUsers.mockResolvedValue({ items: [createAdminUser()], total: 45, page: 1, page_size: 20, pages: 3 })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_openai_total', sort_order: 'asc' }), expect.any(Object))
+    await wrapper.get('[data-test="next-page"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(2, 20, expect.objectContaining({ sort_by: 'usage_openai_total', sort_order: 'asc' }), expect.any(Object))
+    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
+    await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today', sort_order: 'desc' }), expect.any(Object))
+    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
+    await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today', sort_order: 'asc' }), expect.any(Object))
+    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
+    await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'created_at', sort_order: 'desc' }), expect.any(Object))
+    expect(localStorage.getItem('admin-users-usage-sort')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('restores Kiro total sort and requests Kiro today ascending and descending across pages', async () => {
+    localStorage.setItem('user-column-settings-version', '4')
+    localStorage.setItem('user-hidden-columns', JSON.stringify(['balance_platform_quota']))
+    localStorage.setItem('admin-users-usage-sort', JSON.stringify({ key: 'usage_kiro', metric: 'total', order: 'asc' }))
+    listUsers.mockResolvedValue({ items: [createAdminUser()], total: 45, page: 1, page_size: 20, pages: 3 })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+
+    const expectSort = (page: number, sortBy: string, sortOrder: 'asc' | 'desc') => {
+      expect(listUsers).toHaveBeenLastCalledWith(
+        page,
+        20,
+        expect.objectContaining({ sort_by: sortBy, sort_order: sortOrder }),
+        expect.any(Object)
+      )
+    }
+    const toggleKiroSort = async (metric: 'today' | 'total') => {
+      await wrapper.get('[data-test="usage-sort-trigger-usage_kiro"]').trigger('click')
+      await wrapper.get(`[data-test="usage-sort-usage_kiro-${metric}"]`).trigger('click')
+      await flushPromises()
+    }
+
+    expectSort(1, 'usage_kiro_total', 'asc')
+    await wrapper.get('[data-test="next-page"]').trigger('click')
+    await flushPromises()
+    expectSort(2, 'usage_kiro_total', 'asc')
+
+    await toggleKiroSort('today')
+    expectSort(1, 'usage_kiro_today', 'desc')
+    await toggleKiroSort('today')
+    expectSort(1, 'usage_kiro_today', 'asc')
+    await toggleKiroSort('total')
+    expectSort(1, 'usage_kiro_total', 'desc')
+
+    await wrapper.get('[data-test="sort-last-used"]').trigger('click')
+    await flushPromises()
+    expectSort(1, 'last_used_at', 'desc')
+    expect(localStorage.getItem('admin-users-usage-sort')).toBeNull()
+    wrapper.unmount()
   })
 
   it('keeps selected user IDs across pages and clears them after a successful bulk update', async () => {

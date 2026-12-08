@@ -1307,6 +1307,48 @@ func TestGeminiStreamsAccumulatePresentUsageCounters(t *testing.T) {
 	}
 }
 
+func TestGeminiVertexMessagesStreamAccumulatesPartialUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const first = `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":12}]}}` + "\n\n"
+	for _, tc := range []struct {
+		name, tail string
+		want       ClaudeUsage
+	}{
+		{"prompt and candidates", `{"promptTokenCount":1010,"candidatesTokenCount":20}`, ClaudeUsage{InputTokens: 210, CacheReadInputTokens: 800, OutputTokens: 20, ImageOutputTokens: 12}},
+		{"candidates only", `{"candidatesTokenCount":20}`, ClaudeUsage{InputTokens: 200, CacheReadInputTokens: 800, OutputTokens: 20, ImageOutputTokens: 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := first + `data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":` + tc.tail + "}\n\ndata: [DONE]\n\n"
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(stream))}
+			defer resp.Body.Close()
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+			result, err := (&GeminiMessagesCompatService{}).handleStreamingResponseWithAntigravity(c, resp, time.Now(), "gemini-2.5-flash")
+			require.NoError(t, err)
+			require.True(t, result.finished)
+
+			var deltas []gjson.Result
+			for _, line := range strings.Split(rec.Body.String(), "\n") {
+				if payload, ok := strings.CutPrefix(line, "data: "); ok {
+					if event := gjson.Parse(payload); event.Get("type").String() == "message_delta" {
+						deltas = append(deltas, event)
+					}
+				}
+			}
+			require.Len(t, deltas, 1)
+			usage := deltas[0].Get("usage")
+			require.EqualValues(t, tc.want.InputTokens, usage.Get("input_tokens").Int())
+			require.EqualValues(t, tc.want.CacheReadInputTokens, usage.Get("cache_read_input_tokens").Int())
+			require.EqualValues(t, tc.want.OutputTokens, usage.Get("output_tokens").Int())
+			require.EqualValues(t, tc.want.ImageOutputTokens, usage.Get("image_output_tokens").Int())
+			require.Equal(t, &tc.want, result.usage)
+		})
+	}
+}
+
 func TestGeminiMessagesNonStreamingUsageSerialization(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw, wantJSON string
@@ -1736,4 +1778,26 @@ func TestGeminiGoogleOneSavedMappingUsesCodeAssistAndReturnsContent(t *testing.T
 			})
 		}
 	}
+}
+
+func TestGeminiCompatAggregateKeepsUsageGroundingAndFinishAcrossTailFrames(t *testing.T) {
+	sse := `data: {"candidates":[{"content":{"parts":[{"text":"See source."}]}}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80}}` + "\n\n" +
+		`data: {"candidates":[{"finishReason":"MAX_TOKENS","groundingMetadata":{"webSearchQueries":["fixture"]}}],"usageMetadata":{"candidatesTokenCount":5}}` + "\n\n" +
+		`data: {"usageMetadata":{}}` + "\n\n"
+	collected, usage, err := collectGeminiSSE(nil, strings.NewReader(sse), false)
+	require.NoError(t, err)
+	require.Equal(t, &ClaudeUsage{InputTokens: 20, CacheReadInputTokens: 80, OutputTokens: 5}, usage)
+	require.Equal(t, "MAX_TOKENS", extractGeminiFinishReason(collected))
+	require.NotNil(t, extractGeminiGroundingMetadata(collected))
+
+	raw, err := json.Marshal(collected)
+	require.NoError(t, err)
+	reply, responseUsage, err := geminiResponseToResponses(collected, "gemini-test", raw, usage)
+	require.NoError(t, err)
+	require.Equal(t, usage, responseUsage)
+	require.Equal(t, "incomplete", reply.Status)
+	require.NotNil(t, reply.Usage)
+	require.Equal(t, 100, reply.Usage.InputTokens)
+	require.NotNil(t, reply.Usage.InputTokensDetails)
+	require.Equal(t, 80, reply.Usage.InputTokensDetails.CachedTokens)
 }

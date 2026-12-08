@@ -623,7 +623,7 @@ func TestC18F01CompatTerminal(t *testing.T) {
 			var typed *service.UpstreamFailoverError
 			require.Error(t, out.attempts[0].err)
 			require.NotErrorAs(t, out.attempts[0].err, &typed)
-			require.Equal(t, rule, out.attempts[0].committedAfter)
+			require.True(t, out.attempts[0].committedAfter, "Forward already wrote the client error for both matched and default mappings")
 			if rule {
 				c18BoundaryJSONError(t, out, 418, "upstream_error", o.message)
 			} else {

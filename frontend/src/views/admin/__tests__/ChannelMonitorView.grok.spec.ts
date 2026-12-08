@@ -102,6 +102,8 @@ describe('channel monitor Grok provider', () => {
     expect(PROVIDERS).toContain(PROVIDER_GROK)
     const providerButtons = wrapper.findAll('[data-testid^="monitor-provider-"]')
     expect(providerButtons).toHaveLength(PROVIDERS.length)
+    expect(wrapper.findAll('[data-testid="monitor-provider-kiro"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="monitor-provider-ollama_cloud"]')).toHaveLength(1)
     expect(providerButtons[0].element.parentElement?.className).toContain('grid-cols-2')
     expect(providerButtons[0].element.parentElement?.className).toContain('sm:grid-cols-4')
 
@@ -126,6 +128,37 @@ describe('channel monitor Grok provider', () => {
     await wrapper.get('[data-testid="monitor-provider-openai"]').trigger('click')
     expect((endpoint.element as HTMLInputElement).value).toBe('https://gateway.example.com')
     expect((model.element as HTMLInputElement).value).toBe('grok-custom')
+  })
+
+  it('restores Ollama probes and filters linked accounts when leaving Kiro quota mode', async () => {
+    const wrapper = mountDialog()
+    await flushPromises()
+
+    const probe = wrapper.get('[data-testid="monitor-check-mode-probe"]')
+    const quota = wrapper.get('[data-testid="monitor-check-mode-quota"]')
+    const quotaProbe = wrapper.get('[data-testid="monitor-check-mode-quota_probe"]')
+    const accountSelector = '[data-testid="monitor-linked-account"]'
+
+    await wrapper.get('[data-testid="monitor-provider-kiro"]').trigger('click')
+    await flushPromises()
+    expect(quota.attributes('aria-pressed')).toBe('true')
+    expect(probe.attributes('disabled')).toBeDefined()
+    expect(quotaProbe.attributes('disabled')).toBeDefined()
+    expect(wrapper.find(accountSelector).exists()).toBe(true)
+
+    await wrapper.get('[data-testid="monitor-provider-ollama_cloud"]').trigger('click')
+    expect(probe.attributes('aria-pressed')).toBe('true')
+    expect(probe.attributes('disabled')).toBeUndefined()
+    expect(quotaProbe.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find(accountSelector).exists()).toBe(false)
+    const endpoint = wrapper.get<HTMLInputElement>('[data-testid="monitor-endpoint"]')
+    expect(endpoint.element.value).toBe('https://ollama.com')
+
+    await quotaProbe.trigger('click')
+    await flushPromises()
+    expect(wrapper.find(accountSelector).exists()).toBe(true)
+    expect(accountsList.mock.calls.at(-1)?.[2]).toEqual(expect.objectContaining({ platform: 'ollama_cloud' }))
+    wrapper.unmount()
   })
 
   it('prefills only empty Grok fields and preserves existing provider values', async () => {

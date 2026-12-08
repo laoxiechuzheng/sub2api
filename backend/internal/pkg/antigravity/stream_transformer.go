@@ -36,6 +36,10 @@ type StreamingProcessor struct {
 	webSearchQueries  []string
 	groundingChunks   []GeminiGroundingChunk
 	usageMapHook      UsageMapHook
+	// thinkingSignaturePrefix 加在 thinking 块签名前；tool_use 的签名不加。
+	thinkingSignaturePrefix string
+	// dropTextSignatures 见 ResponseTransformOptions.DropTextSignatures。
+	dropTextSignatures bool
 
 	// 累计 usage
 	rawPromptTokens     int
@@ -47,6 +51,10 @@ type StreamingProcessor struct {
 	cacheReadTokens     int
 	imageOutputTokens   int
 	hasContent          bool
+
+	promptBlocked bool
+	// visibleContent 表示已开始过 text 或 tool_use 块（思考块不算）。
+	visibleContent bool
 }
 
 type geminiUsagePresence struct {
@@ -63,6 +71,18 @@ func NewStreamingProcessor(originalModel string) *StreamingProcessor {
 		blockType:     BlockTypeNone,
 		originalModel: originalModel,
 	}
+}
+
+// SetThinkingSignaturePrefix sets a prefix for the signatures of thinking blocks.
+// tool_use signatures are not changed. An empty prefix keeps the output unchanged.
+func (p *StreamingProcessor) SetThinkingSignaturePrefix(prefix string) {
+	p.thinkingSignaturePrefix = prefix
+}
+
+// SetDropTextSignatures drops the signatures of text parts, so no empty thinking
+// block is emitted to carry them. Thinking and tool_use signatures are kept.
+func (p *StreamingProcessor) SetDropTextSignatures(drop bool) {
+	p.dropTextSignatures = drop
 }
 
 // SetUsageMapHook sets an optional hook that modifies usage maps before they are emitted.
@@ -138,6 +158,10 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 		_, _ = result.Write(p.emitMessageStart(&v1Resp))
 	}
 
+	if p.messageStopSent {
+		return result.Bytes()
+	}
+
 	// 处理 parts
 	if len(geminiResp.Candidates) > 0 && geminiResp.Candidates[0].Content != nil {
 		for _, part := range geminiResp.Candidates[0].Content.Parts {
@@ -147,6 +171,12 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 
 	if len(geminiResp.Candidates) > 0 {
 		p.captureGrounding(geminiResp.Candidates[0].GroundingMetadata)
+	}
+
+	if geminiResp.promptBlocked() {
+		p.promptBlocked = true
+		_, _ = result.Write(p.emitFinish(geminiResp.PromptFeedback.BlockReason))
+		return result.Bytes()
 	}
 
 	// 检查是否结束
@@ -303,6 +333,9 @@ func (p *StreamingProcessor) processPart(part *GeminiPart) []byte {
 		if part.Thought {
 			_, _ = result.Write(p.processThinking(part.Text, signature))
 		} else {
+			if p.dropTextSignatures {
+				signature = ""
+			}
 			_, _ = result.Write(p.processText(part.Text, signature))
 		}
 	}
@@ -469,6 +502,9 @@ func (p *StreamingProcessor) startBlock(blockType BlockType, contentBlock map[st
 
 	_, _ = result.Write(p.formatSSE("content_block_start", event))
 	p.blockType = blockType
+	if blockType == BlockTypeText || blockType == BlockTypeFunction {
+		p.visibleContent = true
+	}
 
 	return result.Bytes()
 }
@@ -484,7 +520,7 @@ func (p *StreamingProcessor) endBlock() []byte {
 	// Thinking 块结束时发送暂存的签名
 	if p.blockType == BlockTypeThinking && p.pendingSignature != "" {
 		_, _ = result.Write(p.emitDelta("signature_delta", map[string]any{
-			"signature": p.pendingSignature,
+			"signature": p.thinkingSignaturePrefix + p.pendingSignature,
 		}))
 		p.pendingSignature = ""
 	}
@@ -533,7 +569,7 @@ func (p *StreamingProcessor) emitEmptyThinkingWithSignature(signature string) []
 		"thinking": "",
 	}))
 	_, _ = result.Write(p.emitDelta("signature_delta", map[string]any{
-		"signature": signature,
+		"signature": p.thinkingSignaturePrefix + signature,
 	}))
 	_, _ = result.Write(p.endBlock())
 
@@ -542,6 +578,22 @@ func (p *StreamingProcessor) emitEmptyThinkingWithSignature(signature string) []
 
 // emitFinish 发送结束事件
 func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
+	if p.messageStopSent {
+		return nil
+	}
+	// 模型产出无效且没有输出 text 或 tool_use：发可重试的 error 事件，Claude 客户端会重发请求。
+	// 思考块不算：开启思考时，无效调用之前几乎总有思考摘要。
+	if invalidOutputFinishReasons[finishReason] && !p.visibleContent {
+		p.messageStopSent = true
+		return p.formatSSE("error", map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "api_error",
+				"message": "upstream finished with " + finishReason + " and no content",
+			},
+		})
+	}
+
 	var result bytes.Buffer
 
 	// 关闭最后一个块
@@ -571,11 +623,9 @@ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 	}
 
 	// 确定 stop_reason
-	stopReason := "end_turn"
-	if p.usedTool {
-		stopReason = "tool_use"
-	} else if finishReason == "MAX_TOKENS" {
-		stopReason = "max_tokens"
+	stopReason := claudeStopReason(finishReason, p.usedTool)
+	if p.promptBlocked {
+		stopReason = "refusal"
 	}
 
 	usage := p.usage()

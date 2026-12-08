@@ -2,18 +2,17 @@ package migrations
 
 import (
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// expectedChannelMonitorProviders 是渠道监控 provider 允许的集合，需与
-// service.monitorProviders 及 ent/schema/channel_monitor*.go 的 provider enum 同步。
-// 此处硬编码而非 import service：migrations 是叶子包，被 repository 依赖，反向 import 会成环。
+// expectedChannelMonitorProviders is the storage allowlist for both CHECKs.
+// Keep it aligned with the enum values in the two Ent schemas.
 var expectedChannelMonitorProviders = []string{
-	"anthropic", "antigravity", "deepseek", "gemini", "grok", "kimi", "kiro", "minimax", "openai", "opencode_go", "zhipu",
+	"anthropic", "antigravity", "deepseek", "gemini", "grok", "kimi", "kiro", "minimax", "ollama_cloud", "openai", "opencode_go", "zhipu",
 }
 
 var channelMonitorProviderConstraints = []string{
@@ -43,45 +42,73 @@ func TestChannelMonitorKiroProviderMigration(t *testing.T) {
 	require.NotContains(t, sql, "position('kimi' IN")
 }
 
-// 防回归护栏：按文件名顺序（= 迁移执行顺序）取最后一个重建 provider 约束的迁移，
-// 断言其列表覆盖全部允许 provider，避免后续重建约束时漏项。
-func TestChannelMonitorProviderCheckFinalStateCoversAllProviders(t *testing.T) {
-	entries, err := FS.ReadDir(".")
-	require.NoError(t, err)
+func channelMonitorProviderCheck(t *testing.T, sql, constraint string) []string {
+	t.Helper()
+	checkRE := regexp.MustCompile(`ADD CONSTRAINT ` + regexp.QuoteMeta(constraint) + ` CHECK \(provider IN \(([^)]*)\)\);`)
+	matches := checkRE.FindAllStringSubmatch(sql, -1)
+	require.Len(t, matches, 1, "expected one replacement CHECK for %s", constraint)
 
-	var sqlFiles []string
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".sql") {
-			sqlFiles = append(sqlFiles, e.Name())
-		}
+	var providers []string
+	for _, value := range strings.Split(matches[0][1], ",") {
+		providers = append(providers, strings.Trim(strings.TrimSpace(value), "'"))
 	}
-	sort.Strings(sqlFiles)
+	return providers
+}
 
-	checkRe := regexp.MustCompile(`CHECK \(provider IN \(([^)]*)\)\)`)
+// Replay the provider CHECK transitions using the provider lists from the SQL.
+// The separate structural tests pin the predicates that decide whether the
+// replacement is applied. PostgreSQL execution is a separate release check.
+func TestChannelMonitorProviderMigrationPaths(t *testing.T) {
+	upstream238 := normalizedMigration(t, "238_opencode_go_platform.sql")
+	candidate243 := normalizedMigration(t, ollamaCloudMonitorProviderMigrationFile)
+	custom255 := normalizedMigration(t, "255_channel_monitor_kiro_provider.sql")
+
 	for _, constraint := range channelMonitorProviderConstraints {
-		var last string
-		for _, name := range sqlFiles {
-			body, readErr := FS.ReadFile(name)
-			require.NoError(t, readErr)
-			if strings.Contains(string(body), constraint) {
-				last = name
-			}
-		}
-		require.NotEmpty(t, last, "no migration touches %s", constraint)
+		t.Run(constraint, func(t *testing.T) {
+			old := channelMonitorProviderCheck(t, upstream238, constraint)
+			candidate := channelMonitorProviderCheck(t, candidate243, constraint)
+			kiroOnly := channelMonitorProviderCheck(t, custom255, constraint)
+			require.NotContains(t, old, "kiro")
+			require.NotContains(t, old, "ollama_cloud")
+			require.Contains(t, kiroOnly, "kiro")
+			require.NotContains(t, kiroOnly, "ollama_cloud")
 
-		normalized := normalizedMigration(t, last)
-		matches := checkRe.FindAllStringSubmatch(normalized, -1)
-		require.NotEmpty(t, matches, "migration %s rebuilds %s but has no CHECK (provider IN (...))", last, constraint)
-
-		var got []string
-		for _, raw := range strings.Split(matches[len(matches)-1][1], ",") {
-			if v := strings.Trim(strings.TrimSpace(raw), "'"); v != "" {
-				got = append(got, v)
+			apply243 := func(current []string, validated bool) []string {
+				if validated && slices.Contains(current, "kiro") && slices.Contains(current, "ollama_cloud") {
+					return current
+				}
+				return candidate
 			}
-		}
-		sort.Strings(got)
-		require.Equal(t, expectedChannelMonitorProviders, got,
-			"migration %s 定义的 provider 列表与允许集合不一致；重建 %s 时必须列出全部 provider", last, constraint)
+			apply255 := func(current []string) []string {
+				if slices.Contains(current, "kiro") {
+					return current
+				}
+				return kiroOnly
+			}
+
+			t.Run("upgrade_with_255_already_applied", func(t *testing.T) {
+				upgraded := apply243(kiroOnly, true)
+				require.ElementsMatch(t, expectedChannelMonitorProviders, upgraded)
+				for _, provider := range kiroOnly {
+					require.Contains(t, upgraded, provider)
+				}
+			})
+			t.Run("fresh_243_then_255", func(t *testing.T) {
+				fresh := apply255(apply243(old, true))
+				require.ElementsMatch(t, expectedChannelMonitorProviders, fresh)
+			})
+			t.Run("243_guard", func(t *testing.T) {
+				ollamaOnly := append(slices.Clone(old), "ollama_cloud")
+				require.ElementsMatch(t, expectedChannelMonitorProviders, apply243(ollamaOnly, true))
+				require.ElementsMatch(t, expectedChannelMonitorProviders, apply243(nil, false))
+
+				// Distinguish retaining the existing check from rebuilding it.
+				reordered := slices.Clone(expectedChannelMonitorProviders)
+				slices.Reverse(reordered)
+				require.Equal(t, reordered, apply243(reordered, true))
+				require.Equal(t, candidate, apply243(reordered, false))
+			})
+		})
 	}
 }
 

@@ -73,6 +73,9 @@ func TestAnthropicAPIKeyPromptCache5mRequiresOptInAndExistingControl(t *testing.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			account := &Account{Platform: tc.platform, Type: tc.typeName}
+			if tc.platform != PlatformAnthropic {
+				account.Credentials = map[string]any{"base_url": "https://provider.example.test/anthropic"}
+			}
 			if tc.optIn != nil {
 				account.Extra = map[string]any{"anthropic_prompt_cache_5m": tc.optIn}
 			}

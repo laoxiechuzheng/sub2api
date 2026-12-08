@@ -37,9 +37,70 @@ func ResolvedTargetPlatformFromContext(ctx context.Context) (string, bool) {
 	return platform, true
 }
 
+// normalizeCompositeCandidatePlatforms 归一化候选平台集合：去空白、去空项、
+// 去重并按升序排列；输入为空时返回 nil。池集合在写入 ctx / decision 前必须
+// 经过该函数，保证「稳定候选契约」:同一候选集在请求生命周期内表现一致。
+func normalizeCompositeCandidatePlatforms(platforms []string) []string {
+	normalized := make([]string, 0, len(platforms))
+	for _, platform := range platforms {
+		platform = strings.TrimSpace(platform)
+		if platform == "" {
+			continue
+		}
+		if slices.Contains(normalized, platform) {
+			continue
+		}
+		normalized = append(normalized, platform)
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	slices.Sort(normalized)
+	return normalized
+}
+
+// WithCompositeCandidatePlatforms 在 ctx 上携带 composite 多平台候选池。输入
+// 会被归一化（去重升序），存入 ctx 的是内部副本；空集合不写入。
+func WithCompositeCandidatePlatforms(ctx context.Context, platforms []string) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	normalized := normalizeCompositeCandidatePlatforms(platforms)
+	if len(normalized) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxkey.CompositeCandidatePlatforms, normalized)
+}
+
+// CompositeCandidatePlatformsFromContext 返回当前请求的候选池快照（去重升序）。
+// 返回值为副本，调用方修改不会影响 ctx；未携带池时返回 nil。
+func CompositeCandidatePlatformsFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	platforms, ok := ctx.Value(ctxkey.CompositeCandidatePlatforms).([]string)
+	if !ok || len(platforms) == 0 {
+		return nil
+	}
+	return slices.Clone(platforms)
+}
+
 func WithCompositeRouteDecision(ctx context.Context, decision CompositeRouteDecision) context.Context {
 	if ctx == nil || !decision.Matched {
 		return ctx
+	}
+	if isCompositePoolDecision(decision) {
+		// pool 决策：只携带候选集合与公开模型/来源，不写 ResolvedTargetPlatform /
+		// ResolvedUpstreamModel——最终平台由 selector 选定，选号/重试期间不得被
+		// 单一账号平台覆盖，池请求也不改写 body 模型。
+		ctx = WithCompositeCandidatePlatforms(ctx, decision.CandidatePlatforms)
+		if model := strings.TrimSpace(decision.PublicModel); model != "" {
+			ctx = context.WithValue(ctx, ctxkey.RequestedPublicModel, model)
+		}
+		if source := strings.TrimSpace(decision.Source); source != "" {
+			ctx = context.WithValue(ctx, ctxkey.CompositeRouteSource, source)
+		}
+		return withCompositeRequiredClaimStrength(ctx, decision.RequiredClaimStrength)
 	}
 	ctx = WithResolvedTargetPlatform(ctx, decision.TargetPlatform)
 	if model := strings.TrimSpace(decision.UpstreamModel); model != "" {
@@ -51,7 +112,30 @@ func WithCompositeRouteDecision(ctx context.Context, decision CompositeRouteDeci
 	if source := strings.TrimSpace(decision.Source); source != "" {
 		ctx = context.WithValue(ctx, ctxkey.CompositeRouteSource, source)
 	}
-	return ctx
+	return withCompositeRequiredClaimStrength(ctx, decision.RequiredClaimStrength)
+}
+
+func withCompositeRequiredClaimStrength(ctx context.Context, strength CompositeClaimStrength) context.Context {
+	if strength <= CompositeClaimNone {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxkey.CompositeRequiredClaimStrength, strength)
+}
+
+// WithoutCompositeRouteContext 清除请求切换到兜底/降级分组前残留的原分组 composite
+// 路由与候选池上下文，避免非 composite 兜底分组误继承原分组的候选池或目标平台。
+func WithoutCompositeRouteContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	ctx = context.WithValue(ctx, ctxkey.ResolvedTargetPlatform, "")
+	ctx = context.WithValue(ctx, ctxkey.ResolvedUpstreamModel, "")
+	ctx = context.WithValue(ctx, ctxkey.RequestedPublicModel, "")
+	ctx = context.WithValue(ctx, ctxkey.CompositeRouteSource, "")
+	ctx = context.WithValue(ctx, ctxkey.CompositeRequiredClaimStrength, CompositeClaimNone)
+	ctx = context.WithValue(ctx, ctxkey.CompositeCandidatePlatforms, ([]string)(nil))
+	ctx = context.WithValue(ctx, compositePoolDeniedPlatformsKey{}, ([]string)(nil))
+	return context.WithValue(ctx, compositeAccountTargetKey{}, CompositeAccountTarget{})
 }
 
 type compositeAccountTargetKey struct{}
@@ -78,17 +162,26 @@ func compositeAccountModelEligible(ctx context.Context, account *Account) bool {
 	if ctx == nil {
 		return true
 	}
-	if target, ok := ctx.Value(compositeAccountTargetKey{}).(CompositeAccountTarget); ok {
+	if account == nil {
+		return false
+	}
+	if target, ok := ctx.Value(compositeAccountTargetKey{}).(CompositeAccountTarget); ok && target.Platform != "" {
 		// The account roster and scheduler snapshot may refresh separately
 		// after a panel priority edit. Keep the chosen IDs eligible while
 		// retaining the ordering captured at the start of this request.
-		if _, inTier := slices.BinarySearch(target.accountIDs, account.ID); account.Platform != target.Platform || !inTier {
+		_, inTier := slices.BinarySearch(target.accountIDs, account.ID)
+		if !inTier || account.Platform != target.Platform {
 			return false
 		}
+		model, ok := RequestedPublicModelFromContext(ctx)
+		return !ok || compositeAccountClaimsModel(account, model)
 	}
-	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
+	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount && !compositeMixedSchedulingExpandedAccount(ctx, account) {
 		if model, modelOK := RequestedPublicModelFromContext(ctx); modelOK {
-			return compositeAccountClaimsModel(account, model)
+			if account.Platform == PlatformKiro {
+				return compositeAccountClaimsModel(account, model)
+			}
+			return CompositeAccountMeetsClaimTier(ctx, account, model)
 		}
 	}
 	return true
@@ -178,12 +271,14 @@ type CompositeRouteTrace struct {
 	RouteID         int64
 	RequestKind     string
 	AccountFallback bool
+	HasFallbacks    bool
 
 	mu                        sync.Mutex
 	fallbackChain             string
 	usageSubmitted            atomic.Bool
 	usageRecorded             atomic.Bool
 	responsesToolsUnsupported atomic.Bool
+	statefulForward           atomic.Bool
 }
 
 type compositeRouteTraceKey struct{}
@@ -235,6 +330,18 @@ func (t *CompositeRouteTrace) ResponsesToolsUnsupported() bool {
 	return t != nil && t.responsesToolsUnsupported.Load()
 }
 
+// MarkStatefulForward prevents a continuation from crossing targets once
+// the handler has tried to forward it using the selected response state.
+func (t *CompositeRouteTrace) MarkStatefulForward() {
+	if t != nil {
+		t.statefulForward.Store(true)
+	}
+}
+
+func (t *CompositeRouteTrace) StatefulForward() bool {
+	return t != nil && t.statefulForward.Load()
+}
+
 func (t *CompositeRouteTrace) UsageRecorded() bool {
 	return t != nil && t.usageRecorded.Load()
 }
@@ -276,6 +383,12 @@ func applyCompositeRouteTrace(ctx context.Context, usage *UsageLog) {
 // DetectModelPlatform maps common public model IDs to the concrete provider
 // platform used by sub2api. It intentionally returns false for ambiguous model
 // names so composite groups fail closed instead of guessing.
+//
+// ollama_cloud（与 opencode_go 同理）刻意不在本表：本函数只有模型名入参、没有
+// host 入参，而 ollama 转售的模型家族（gpt-oss / kimi-k2 / glm / deepseek /
+// qwen）与上方前缀规则直接冲突（如 gpt- 已映射 openai）——在这里加 ollama
+// 分支等于按名字前缀静默错投。ollama_cloud 进入 composite 只走显式 route 与
+// ownership resolver（账号目录），不要给本函数加 ollama 分支。
 func DetectModelPlatform(model string) (string, bool) {
 	normalized := strings.ToLower(strings.TrimSpace(model))
 	if normalized == "" {
@@ -384,6 +497,23 @@ func (s *GatewayService) resolveCompositeRouteDecision(ctx context.Context, grou
 			TargetPlatform: platform,
 			UpstreamModel:  upstreamModel,
 			Endpoint:       normalizeCompositeRouteEndpoint(endpoint),
+		}, true, nil
+	}
+	// 已解析的池决策优先于重新解析：避免因 TargetPlatform 为空被误报 unknown
+	// 或折叠成 detector 单平台。显式 pin（ResolvedTargetPlatform）仍优先于池，
+	// 保持既有 single 行为（如 gemini 端点 fallback pin）。
+	if candidates := CompositeCandidatePlatformsFromContext(ctx); len(candidates) > 0 {
+		source := CompositeRouteSourceAccountPool
+		if resolvedSource, sourceOK := CompositeRouteSourceFromContext(ctx); sourceOK && resolvedSource != "" {
+			source = resolvedSource
+		}
+		return CompositeRouteDecision{
+			Matched:            true,
+			Source:             source,
+			GroupID:            group.ID,
+			PublicModel:        requestedModel,
+			CandidatePlatforms: candidates,
+			Endpoint:           normalizeCompositeRouteEndpoint(endpoint),
 		}, true, nil
 	}
 	decision, err := s.compositeResolver.Resolve(ctx, group.ID, requestedModel, endpoint)

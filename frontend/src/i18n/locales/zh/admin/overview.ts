@@ -593,7 +593,7 @@ export default {
       today: '今日',
       total: '近30天',
       sortBy: '排序方式',
-      sortCurrentPageOnly: '仅对本页数据排序',
+      sortAllMatchingUsers: '对全部符合筛选条件的用户排序',
       noSubscription: '暂无订阅',
       publicGroupCount: '+{count} 公开',
       exclusiveLabel: '专属',
@@ -982,6 +982,7 @@ export default {
         minimax: 'MiniMax',
         opencode_go: 'OpenCode',
         typesafe: 'TypeSafe / Jev',
+        ollama_cloud: 'Ollama Cloud',
         composite: 'Composite',
       },
       kiroCache: {
@@ -1221,6 +1222,7 @@ export default {
         matchType: '匹配方式',
         endpoint: '端点',
         targetPlatform: '目标平台',
+        candidatePlatforms: '候选平台',
         upstreamModel: '上游模型',
         fallbackModels: '备用模型（失败时按顺序切换）',
         addFallbackModel: '添加备用模型',
@@ -1363,6 +1365,8 @@ export default {
         },
         sources: {
           route: '路由',
+          accountModel: '账号映射',
+          accountPool: '跨平台账号池',
           detector: '内置识别'
         }
       },

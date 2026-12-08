@@ -36,6 +36,9 @@ func (s *GatewayService) ForwardAsResponses(
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
 	startTime := time.Now()
+	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
+		return nil, err
+	}
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {
@@ -294,6 +297,10 @@ func (s *GatewayService) ForwardAsResponses(
 
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
+			upstreamURL := ""
+			if upstreamReq != nil {
+				upstreamURL = safeUpstreamURL(upstreamReq.URL.String())
+			}
 
 			// Apply account policies to the final response after the one-shot rectification.
 			shouldDisable := false
@@ -309,13 +316,13 @@ func (s *GatewayService) ForwardAsResponses(
 					AccountName:        account.Name,
 					UpstreamStatusCode: resp.StatusCode,
 					UpstreamRequestID:  resp.Header.Get("x-request-id"),
+					UpstreamURL:        upstreamURL,
 					Kind:               "failover",
 					Message:            upstreamMsg,
 				})
 				return nil, newGatewayHTTPFailoverError(account, resp.StatusCode, respBody, shouldDisable)
 			}
 
-			// Non-failover error: return Responses-formatted error to client
 			if account.Platform == PlatformKiro {
 				if fixed, ok := kiroContextLengthClientMessage(resp.StatusCode, respBody); ok {
 					if isCompact {
@@ -326,7 +333,32 @@ func (s *GatewayService) ForwardAsResponses(
 					return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 				}
 			}
-			writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+			// Non-failover error: keep the upstream status in Ops, but do not leak
+			// upstream-only statuses or messages (for example 410 Gone from a
+			// migrated base URL) to the client. Configured passthrough rules win.
+			setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				ProxyID:            opsUpstreamProxyID(account),
+				ProxyName:          opsUpstreamProxyName(account),
+				Platform:           account.Platform,
+				AccountID:          account.ID,
+				AccountName:        account.Name,
+				UpstreamStatusCode: resp.StatusCode,
+				UpstreamRequestID:  resp.Header.Get("x-request-id"),
+				UpstreamURL:        upstreamURL,
+				Kind:               "http_error",
+				Message:            upstreamMsg,
+			})
+			if status, errType, errMsg, matched := applyErrorPassthroughRule(
+				c, account.Platform, resp.StatusCode, respBody,
+				http.StatusBadGateway, "server_error", "Upstream request failed",
+			); matched {
+				writeResponsesError(c, status, errType, errMsg)
+				return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+			}
+
+			statusCode, message := mapCompatClientError(resp.StatusCode, upstreamMsg)
+			writeResponsesError(c, statusCode, "server_error", message)
 			return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 		}
 	}
@@ -1096,4 +1128,23 @@ func mapUpstreamStatusCode(code int) int {
 		return http.StatusBadGateway
 	}
 	return code
+}
+
+// mapCompatClientError maps a non-failover upstream error to the client-facing
+// status and message for the Chat Completions and Responses compatibility
+// entrypoints.
+//
+// Statuses that describe the caller's own request (400/404/413/422) keep their
+// status and sanitized upstream message. Every other status - notably 410 Gone
+// from a migrated upstream base URL - is an account/upstream-level condition:
+// it is collapsed into a generic 502 so these entrypoints match /v1/messages
+// and do not expose upstream migration hints.
+func mapCompatClientError(statusCode int, upstreamMessage string) (int, string) {
+	switch statusCode {
+	case http.StatusBadRequest, http.StatusNotFound,
+		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return statusCode, upstreamMessage
+	default:
+		return http.StatusBadGateway, "Upstream request failed"
+	}
 }

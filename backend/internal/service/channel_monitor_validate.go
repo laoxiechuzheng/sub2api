@@ -9,10 +9,9 @@ import (
 // 渠道监控参数校验与归一化辅助函数。
 // 校验失败一律返回 channel_monitor_const.go 中预定义的 Err* 错误，错误信息不含具体 IP/hostname，避免泄露内网拓扑。
 
-// monitorProviders 渠道监控支持的全部 provider（单一权威来源）。
-// 与迁移 226 + 229 的 CHECK 约束终态、ent/schema/channel_monitor.go 及
-// channel_monitor_request_template.go 的 provider enum 三者保持同步。
-// 不再以 adapter 表为唯一来源：antigravity 与 kiro 没有探活 adapter，但支持配额模式。
+// monitorProviders 是服务层接受的渠道监控 provider。
+// 迁移 243 和两张表的 Ent 枚举还保留历史存储值 opencode_go。
+// antigravity 与 kiro 没有探活 adapter，但支持配额模式。
 //
 //nolint:gochecknoglobals // 静态查表，初始化后不变。
 var monitorProviders = map[string]struct{}{
@@ -26,6 +25,7 @@ var monitorProviders = map[string]struct{}{
 	MonitorProviderZhipu:       {},
 	MonitorProviderDeepseek:    {},
 	MonitorProviderMiniMax:     {},
+	MonitorProviderOllamaCloud: {},
 }
 
 // probeCapableProviders 支持探活（probe / quota_probe）的 provider。
@@ -42,6 +42,8 @@ var probeCapableProviders = map[string]struct{}{
 	MonitorProviderZhipu:     {},
 	MonitorProviderDeepseek:  {},
 	MonitorProviderMiniMax:   {},
+	// ollama_cloud 官方提供 OpenAI 兼容 /v1/chat/completions，可真实探活。
+	MonitorProviderOllamaCloud: {},
 }
 
 // validateProvider 校验 provider 字符串。
@@ -222,6 +224,11 @@ func normalizeMonitorPrimaryModel(provider, checkMode, model string) string {
 func monitorAccountQuotaCapability(account *Account) error {
 	switch account.Platform {
 	case PlatformOpenCodeGo:
+		return nil
+	case PlatformOllamaCloud:
+		if ollamaCloudUsageEligibilityReason(account) != "" {
+			return ErrChannelMonitorAccountNotSupportable
+		}
 		return nil
 	case PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax:
 		if account.IsCodingPlan() {

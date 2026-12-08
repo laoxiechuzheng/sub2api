@@ -384,3 +384,39 @@ func TestCompositeFallbackFinalBareSSEMatchesIngressProtocol(t *testing.T) {
 		}
 	}
 }
+
+func TestCompositeFallbackRequestScopeWinsOverLocalRoutingFailure(t *testing.T) {
+	route := compositeFallbackRoute(service.CompositeRouteFallback{UpstreamModel: "backup"})
+	router, calls := newCompositeFallbackRouter(t, route, func(c *gin.Context, attempt int) {
+		if attempt > 0 {
+			c.Status(http.StatusNoContent)
+			return
+		}
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		service.MarkOpsRequestScopedError(c, "previous_response_id")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": "continuation failed"}})
+	})
+	recorder := serveCompositeFallback(router, "/v1/responses", `{"model":"gpt-6.1-sol","previous_response_id":"resp_owner"}`)
+	require.Len(t, *calls, 1)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "continuation failed")
+}
+
+func TestCompositeFallbackStatefulForwardStopsReplayWithoutUsage(t *testing.T) {
+	route := compositeFallbackRoute(service.CompositeRouteFallback{UpstreamModel: "backup"})
+	router, calls := newCompositeFallbackRouter(t, route, func(c *gin.Context, attempt int) {
+		if attempt > 0 {
+			c.Status(http.StatusNoContent)
+			return
+		}
+		trace := service.CompositeRouteTraceFromContext(c.Request.Context())
+		require.True(t, trace.HasFallbacks)
+		require.False(t, trace.UsageCommitted())
+		trace.MarkStatefulForward()
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"message": "owner upstream unavailable"}})
+	})
+	recorder := serveCompositeFallback(router, "/v1/responses", `{"model":"gpt-6.1-sol","previous_response_id":"resp_owner"}`)
+	require.Len(t, *calls, 1)
+	require.Equal(t, http.StatusBadGateway, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "owner upstream unavailable")
+}

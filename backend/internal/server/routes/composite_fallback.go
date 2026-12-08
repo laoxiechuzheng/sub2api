@@ -89,7 +89,7 @@ func compositeRewriteModel(routePath string, body []byte, publicModel, targetMod
 // would fail identically on every target and are returned as is. An attempt
 // that already handed usage to billing, or whose client went away, is final.
 func compositeFallbackRetryable(c *gin.Context, base *http.Request, outcome compositeFallbackOutcome, trace *service.CompositeRouteTrace) bool {
-	if !outcome.Failed || outcome.DownstreamFailed || base.Context().Err() != nil || trace.UsageCommitted() || service.GetOpsCyberPolicy(c) != nil {
+	if !outcome.Failed || outcome.DownstreamFailed || base.Context().Err() != nil || trace.UsageCommitted() || trace.StatefulForward() || service.GetOpsCyberPolicy(c) != nil {
 		return false
 	}
 	streamErr, hasStreamErr := service.OpsStreamErrorFromContext(c)
@@ -106,6 +106,9 @@ func compositeFallbackRetryable(c *gin.Context, base *http.Request, outcome comp
 	} else if outcome.InBand && upstreamStatus >= http.StatusBadRequest {
 		status = upstreamStatus
 	}
+	if service.IsOpsRequestScopedError(c) || (hasStreamErr && streamErr.RequestScoped) {
+		return false
+	}
 	if service.HasOpsClientBusinessLimited(c) {
 		switch service.OpsClientBusinessLimitedReason(c) {
 		case service.OpsClientBusinessLimitedReasonLocalModelConfiguration,
@@ -114,9 +117,6 @@ func compositeFallbackRetryable(c *gin.Context, base *http.Request, outcome comp
 		default:
 			return false
 		}
-	}
-	if service.IsOpsRequestScopedError(c) || (hasStreamErr && streamErr.RequestScoped) {
-		return false
 	}
 	if trace.ResponsesToolsUnsupported() {
 		// 仅显式模型链的 Responses 工具能力不匹配可按此路径回退；它不是上游错误。
@@ -190,7 +190,7 @@ func runCompositeRouteWithFallback(c *gin.Context, base *http.Request, routePath
 	// rewritten from the original bytes.
 	prepare := func(target compositeRouteTarget, chain string) *service.CompositeRouteTrace {
 		trace := &service.CompositeRouteTrace{
-			RouteID: routeID, RequestKind: decision.RequestKind, AccountFallback: target.accountTarget != nil,
+			RouteID: routeID, RequestKind: decision.RequestKind, AccountFallback: target.accountTarget != nil, HasFallbacks: len(targets) > 1,
 		}
 		trace.SetFallbackChain(chain)
 		attempt := decision

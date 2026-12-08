@@ -25,8 +25,9 @@ func NewChannelMonitorRequestTemplateHandler(templateService *service.ChannelMon
 // --- DTO ---
 
 type channelMonitorTemplateCreateRequest struct {
-	Name             string            `json:"name" binding:"required,max=100"`
-	Provider         string            `json:"provider" binding:"required,oneof=openai anthropic gemini grok kiro"`
+	Name string `json:"name" binding:"required,max=100"`
+	// Provider 沿用模板创建接口的短名单。应用模板时仍校验 provider 与监控一致。
+	Provider         string            `json:"provider" binding:"required,oneof=openai anthropic gemini grok kiro ollama_cloud"`
 	APIMode          string            `json:"api_mode" binding:"omitempty,oneof=chat_completions responses"`
 	Description      string            `json:"description" binding:"max=500"`
 	ExtraHeaders     map[string]string `json:"extra_headers"`

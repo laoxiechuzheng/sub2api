@@ -15,7 +15,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// 包装最内层 RoundTripper，使 Grok 兼容重试和 HTTP 重定向也分别记录真正发出的正文。
+// 在请求体压缩前捕获逻辑 JSON，分别记录 Grok 兼容重试和 HTTP 重定向。
 func httpClientWithRequestDiagnostic(client *http.Client, req *http.Request, accountID int64) *http.Client {
 	if client == nil || req == nil || requestdiagnostic.FromContext(req.Context()) == nil {
 		return client

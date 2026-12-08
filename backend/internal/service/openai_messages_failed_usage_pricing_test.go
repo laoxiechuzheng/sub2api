@@ -133,7 +133,11 @@ func (f *c18PriceFixture) settle(t *testing.T, result *OpenAIForwardResult, mark
 	t.Helper()
 	nl, nb := f.log.calls, f.bill.calls
 	if mark != nil {
-		f.s.RecordCyberPolicyUsageLog(context.Background(), CyberPolicyUsageInput{Result: result, APIKey: f.key, Account: f.account, Model: public, RequestID: id, InputTokens: mark.UpstreamInTok, OutputTokens: mark.UpstreamOutTok, RequestPayloadHash: HashUsageRequestPayload([]byte("fixture payload")), ChannelUsageFields: fields})
+		f.s.RecordCyberPolicyUsageLog(context.Background(), CyberPolicyUsageInput{
+			Result: result, APIKey: f.key, Account: f.account, Model: public, RequestID: id,
+			InboundEndpoint: "/v1/messages", InputTokens: mark.UpstreamInTok, OutputTokens: mark.UpstreamOutTok,
+			RequestPayloadHash: HashUsageRequestPayload([]byte("fixture payload")), ChannelUsageFields: fields,
+		})
 	} else {
 		require.NotNil(t, result)
 		copyResult := *result
