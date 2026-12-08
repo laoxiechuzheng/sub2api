@@ -1321,7 +1321,7 @@ func TestGeminiVertexMessagesStreamAccumulatesPartialUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := first + `data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":` + tc.tail + "}\n\ndata: [DONE]\n\n"
 			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(stream))}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)

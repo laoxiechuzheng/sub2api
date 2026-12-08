@@ -436,7 +436,8 @@ func TestHTTPUpstreamDiagnosticCapturesJSONBeforeGzipOnRedirect(t *testing.T) {
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
 			cfg := newGzipTestService(req.URL.Hostname()).cfg
-			svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+			svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+			require.True(t, ok)
 			var resp *http.Response
 			if withTLS {
 				profile := &tlsfingerprint.Profile{Name: "diagnostic-gzip"}
