@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -518,4 +519,67 @@ func TestOpenAIPassthroughCompactFallbackSecondStreamFailureUsesStandardErrorPat
 	require.True(t, events[1].Passthrough)
 	require.Equal(t, proxy.URL(), upstream.lastProxyURL)
 	requireCompactEventsAttributedTo(t, events, proxy)
+}
+
+func TestNonStreamingPassthroughPartialUsage(t *testing.T) {
+	const body = `{"model":"gpt-5.5","stream":false,"input":[{"type":"compaction_trigger"}]}`
+	const failure = `"error":{"code":"context_length_exceeded","message":"context window exceeded"}`
+	const usage = `"usage":{"input_tokens":17,"output_tokens":4,"input_tokens_details":{"cached_tokens":3}}`
+	const image = `{"id":"ig_1","type":"image_generation_call","result":"final-a","size":"1024x1024"}`
+	const early = `{"type":"response.in_progress","response":{"id":"resp_1",` + usage + `}}`
+	const failed = `{"type":"response.failed","response":{"status":"failed",` + failure + `}}`
+	for _, tt := range []struct {
+		name                  string
+		frames                []string
+		image, restore, retry bool
+	}{
+		{name: "failed terminal", frames: []string{`{"type":"response.failed","response":{"id":"resp_1","status":"failed",` + usage + `,` + failure + `}}`}},
+		{name: "progress before error", frames: []string{early, `{"type":"error",` + failure + `}`}},
+		{name: "image only", image: true, frames: []string{`{"type":"response.failed","response":{"id":"resp_1","status":"failed","output":[` + image + `],` + failure + `}}`}},
+		{name: "no usage retries", retry: true, frames: []string{failed}},
+		// A valid JSON number outside float64 range fails namespace restoration.
+		{name: "restore", restore: true, frames: []string{early, `{"type":"response.completed","response":{"id":"resp_1","output":[],"value":1e999,"usage":{"input_tokens":0}}}`}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
+			MarkOpenAINativeCompactionV2(c)
+			if tt.restore {
+				setOpenAIResponsesNamespaceNames(c, map[string]apicompat.ResponsesNamespaceName{"ns_tool": {Namespace: "ns", Name: "tool"}})
+			}
+			stream := "data: " + strings.Join(tt.frames, "\n\ndata: ") + "\n\n"
+			upstream := &httpUpstreamRecorder{}
+			for range 2 {
+				upstream.responses = append(upstream.responses, &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))})
+			}
+			svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-5.4"}}, httpUpstream: upstream}
+			account, _ := compactFallbackManagedProxyAccount()
+			result, err := svc.forwardOpenAIPassthrough(context.Background(), c, account, []byte(body), []byte(body), "gpt-5.5", false, nil, false, time.Now())
+			require.Error(t, err)
+			if tt.retry {
+				require.Len(t, upstream.bodies, 2)
+				require.Nil(t, result)
+				require.Equal(t, http.StatusBadRequest, c.Writer.Status())
+				return
+			}
+			require.Len(t, upstream.bodies, 1)
+			require.NotNil(t, result)
+			require.Equal(t, "resp_1", result.ResponseID)
+			require.True(t, result.HasObservedUsage())
+			if tt.restore {
+				require.ErrorContains(t, err, "restore OpenAI passthrough namespace response")
+			} else {
+				var signal *openAICompactFallbackSignal
+				require.ErrorAs(t, err, &signal)
+				require.ErrorContains(t, err, "context window exceeded")
+			}
+			if tt.image {
+				require.Equal(t, 1, result.ImageCount)
+				require.Equal(t, []string{"1024x1024"}, result.ImageOutputSizes)
+			} else {
+				require.Equal(t, 17, result.Usage.InputTokens)
+				require.Equal(t, 4, result.Usage.OutputTokens)
+				require.Equal(t, 3, result.Usage.CacheReadInputTokens)
+			}
+		})
+	}
 }

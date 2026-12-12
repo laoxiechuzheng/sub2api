@@ -263,6 +263,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if policyModel == "" {
 		policyModel = reqModel
 	}
+	if cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body); ceilingErr != nil {
+		if IsReasoningEffortPolicyDenied(ceilingErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
+		}
+		return nil, ceilingErr
+	} else if changed {
+		body = cappedBody
+		reasoningEffort = extractOpenAIReasoningEffortFromBody(body, policyModel, reqModel)
+	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {
 		var blocked *OpenAIFastBlockedError
@@ -450,7 +459,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		if reqStream {
-			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
+			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel)
 			if handleErr != nil && (result == nil || !hasOpenAIPartialForwardUsage(result.usage, result.imageCount)) {
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
@@ -478,8 +487,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
 		} else {
-			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
-			if handleErr != nil {
+			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
+			if handleErr != nil && (result == nil || !hasOpenAIPartialForwardUsage(result.usage, result.imageCount)) {
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
@@ -499,6 +508,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				_ = resp.Body.Close()
 				return nil, handleErr
 			}
+			forwardErr = handleErr
 			usage = result.usage
 			responseID = strings.TrimSpace(result.responseID)
 			imageCount = result.imageCount
@@ -2174,8 +2184,8 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 // classifier that fails over only on positively transient markers, while
 // `response.failed` uses the fuller one.
 //
-// Replay is safe here because the body was fully buffered by
-// ReadUpstreamResponseBody and this runs before any semantic byte is written.
+// A buffered body can still carry billable usage. The passthrough caller
+// returns that usage with the error so the handler can block replay.
 // Whether a failover actually happens stays the handler's call:
 // openAIForwardMayFailover compares OpenAICompactKeepaliveAdjustedWrittenSize
 // against its pre-Forward snapshot, so a request that already emitted output is
@@ -2775,6 +2785,32 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	}, nil
 }
 
+// partialPassthroughSSE reads the original frames on error, before any fallback.
+// A terminal with zero usage must not erase progressive observations.
+func (s *OpenAIGatewayService) partialPassthroughSSE(body string, outputIncludesReasoning bool) *openaiNonStreamingResultPassthrough {
+	usage := &OpenAIUsage{}
+	images := newOpenAIImageOutputCounter()
+	var responseID string
+	forEachOpenAISSEFrame(body, func(eventType string, data []byte) {
+		s.parseSSEUsageBytesWithType(data, eventType, usage, outputIncludesReasoning)
+		if responseID == "" {
+			responseID = extractOpenAIResponseIDFromJSONBytes(data)
+		}
+		if eventType == "response.failed" || eventType == "error" {
+			images.AddJSONResponse(data)
+		} else {
+			images.AddSSEData(data)
+		}
+	})
+	if !hasOpenAIPartialForwardUsage(usage, images.Count()) {
+		return nil
+	}
+	return &openaiNonStreamingResultPassthrough{
+		OpenAIUsage: usage, usage: usage, responseID: responseID,
+		imageCount: images.Count(), imageOutputSizes: images.Sizes(),
+	}
+}
+
 // handlePassthroughSSEToJSON converts an SSE response body into a JSON
 // response for the passthrough path. It mirrors handleSSEToJSON while
 // preserving passthrough payloads, except compact-only model remapping may
@@ -2784,17 +2820,26 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 	outputIncludesReasoning := s.openRouterNativeResponsesOutputIncludesReasoning(c, account, originalModel, mappedModel)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
+		partial := s.partialPassthroughSSE(bodyText, outputIncludesReasoning)
+		if partial != nil {
+			if hit, code, message := detectOpenAICyberPolicy(terminalPayload); hit {
+				MarkOpsCyberPolicy(c, CyberPolicyMark{
+					Code: code, Message: message, Body: truncateString(string(terminalPayload), 4096),
+					UpstreamStatus: http.StatusOK, UpstreamInTok: partial.usage.InputTokens, UpstreamOutTok: partial.usage.OutputTokens,
+				})
+			}
+		}
 		msg := extractOpenAISSEErrorMessage(terminalPayload)
 		if msg == "" {
 			msg = "Upstream compact response failed"
 		}
 		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
-			return nil, compactErr
+			return partial, compactErr
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
-			return nil, failoverErr
+			return partial, failoverErr
 		}
-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+		return partial, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 	if !ok && terminalOK {
@@ -2824,7 +2869,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		body = s.correctToolCallsInResponseBody(body)
 		restoredBody, restoreErr := restoreOpenAIResponsesNamespacePayload(c, body)
 		if restoreErr != nil {
-			return nil, fmt.Errorf("restore OpenAI passthrough namespace response: %w", restoreErr)
+			return s.partialPassthroughSSE(bodyText, outputIncludesReasoning), fmt.Errorf("restore OpenAI passthrough namespace response: %w", restoreErr)
 		}
 		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
 		body = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)

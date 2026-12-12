@@ -606,3 +606,30 @@ func TestOpenAICyberPartialResultHoldsReservationUntilBillingCompletes(t *testin
 		})
 	}
 }
+
+func TestNonStreamingPassthroughPartialUsageBilledOnce(t *testing.T) {
+	for _, code := range []string{"server_error", "cyber_policy"} {
+		t.Run(code, func(t *testing.T) {
+			upstream := &usageAttributionUpstream{body: strings.ReplaceAll(usageAttributionFailed, "server_error", code)}
+			h, c, rec, repo, trace := newUsageAttributionHandler(t, upstream, nil, "responses", true)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","stream":false,"input":"hello"}`)).WithContext(c.Request.Context())
+			c.Request.Header.Set("Content-Type", "application/json")
+			h.cfg.RunMode = config.RunModeStandard
+			billing := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, h.cfg, nil)
+			t.Cleanup(billing.Stop)
+			h.billingCacheService = billing
+			h.Responses(c)
+			require.EqualValues(t, 1, upstream.calls.Load(), rec.Body.String())
+			require.True(t, trace.UsageCommitted())
+			got := waitUsageAttribution(t, repo)
+			require.EqualValues(t, 1, repo.calls.Load())
+			require.Equal(t, code == "cyber_policy", got.log.RequestType == service.RequestTypeCyberBlocked)
+			require.Equal(t, 11, got.log.InputTokens)
+			require.Equal(t, 3, got.log.OutputTokens)
+			repo.billing.mu.Lock()
+			defer repo.billing.mu.Unlock()
+			require.Len(t, repo.billing.commands, 1)
+			require.InDelta(t, 11*2e-6+3*8e-6, repo.billing.commands[0].BalanceCost, 1e-12)
+		})
+	}
+}

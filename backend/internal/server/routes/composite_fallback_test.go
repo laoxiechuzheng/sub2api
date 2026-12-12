@@ -766,3 +766,29 @@ func TestClassifyCompositeSSEEvent(t *testing.T) {
 	_, status = classifyCompositeSSEEvent([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"))
 	require.Equal(t, 529, status)
 }
+
+func TestCompositeGPT63RequestScoped(t *testing.T) {
+	const body = `{"model":"gpt-6.3-astra","reasoning":{"effort":"none"},"input":"hi"}`
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			route := compositeFallbackRoute(service.CompositeRouteFallback{UpstreamModel: "backup"})
+			route.PublicModel, route.UpstreamModel = "gpt-6.3-astra", "gpt-6.3-astra"
+			router, calls := newCompositeFallbackRouter(t, route, func(c *gin.Context, attempt int) {
+				if stream {
+					c.Header("Content-Type", "text/event-stream")
+					c.Writer.WriteHeaderNow()
+				}
+				account := &service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+				_, err := (&service.OpenAIGatewayService{}).Forward(c.Request.Context(), c, account, []byte(body))
+				require.ErrorContains(t, err, "does not support reasoning effort")
+				require.True(t, service.IsOpsRequestScopedError(c))
+			})
+			rec := serveCompositeFallback(router, "/v1/responses", body)
+			require.Len(t, *calls, 1)
+			require.Contains(t, rec.Body.String(), "invalid_request_error")
+			if !stream {
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+			}
+		})
+	}
+}
