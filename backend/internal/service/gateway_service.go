@@ -708,7 +708,10 @@ type ForwardResult struct {
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           ClaudeUsage
-	Model           string
+	// TurnUsages keeps independent Kiro WebSearch contexts for pricing.
+	// Usage remains the aggregate for the single downstream usage record.
+	TurnUsages []ClaudeUsage
+	Model      string
 	// UpstreamModel is the actual upstream model after mapping.
 	// Prefer empty when it is identical to Model; persistence normalizes equal values away as no-op mappings.
 	UpstreamModel string

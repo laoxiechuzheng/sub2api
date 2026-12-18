@@ -1829,9 +1829,9 @@ func openAICacheCreationTTLTokensFromUsage(value gjson.Result, aggregate int) (i
 }
 
 func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	body, err := readUpstreamResponseBodyPrefix(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
-		return nil, err
+		return s.partialResponsesBeforeReadError(c, account, body, originalModel, mappedModel), err
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -1970,6 +1970,95 @@ func bodyHasSSEFraming(body []byte) bool {
 	return false
 }
 
+// partialNonStreamingSSE reads the original frames on error, before any fallback.
+// A terminal with zero usage must not erase progressive observations.
+func (s *OpenAIGatewayService) partialNonStreamingSSE(account *Account, body string, outputIncludesReasoning bool) *openaiNonStreamingResult {
+	usage := &OpenAIUsage{}
+	images := newOpenAIImageOutputCounter()
+	var responseID string
+	forEachOpenAISSEFrame(body, func(eventType string, data []byte) {
+		s.parseSSEUsageBytesWithType(data, eventType, usage, outputIncludesReasoning)
+		if responseID == "" {
+			responseID = extractOpenAIResponseIDFromJSONBytes(data)
+		}
+		if eventType == "response.failed" || eventType == "error" {
+			images.AddJSONResponse(data)
+		} else {
+			images.AddSSEData(data)
+		}
+	})
+	var searchCount int
+	if account != nil && account.IsGrok() {
+		searchCount = countGrokNativeSearchCallsFromSSEBody(body)
+	}
+	if !hasOpenAIPartialForwardUsage(usage, images.Count()) && searchCount == 0 {
+		return nil
+	}
+	return &openaiNonStreamingResult{
+		OpenAIUsage: usage, usage: usage, responseID: responseID,
+		imageCount: images.Count(), imageOutputSizes: images.Sizes(), searchCount: searchCount,
+	}
+}
+
+// A read error is not an SSE end-of-stream. Discard the unterminated suffix
+// before invoking parsers that normally flush their last event at EOF.
+func (s *OpenAIGatewayService) partialResponsesBeforeReadError(c *gin.Context, account *Account, body []byte, originalModel, mappedModel string) *openaiNonStreamingResult {
+	end := bytes.LastIndex(body, []byte("\n\n"))
+	if end >= 0 {
+		end += 2
+	}
+	if crlf := bytes.LastIndex(body, []byte("\n\r\n")); crlf >= 0 && crlf+3 > end {
+		end = crlf + 3
+	}
+	if end <= 0 || !bodyHasSSEFraming(body[:end]) {
+		return nil
+	}
+	frames := string(body[:end])
+	observer := upstreamResponseModelObserverFromContext(c)
+	if observer == nil {
+		observer = beginUpstreamResponseModelObservation(c)
+	}
+	observeOpenAISSEBody(observer, frames)
+	partial := s.partialNonStreamingSSE(account, frames, s.openRouterNativeResponsesOutputIncludesReasoning(c, account, originalModel, mappedModel))
+	if event, payload, ok := extractOpenAISSETerminalEvent(frames); ok && (event == "response.failed" || event == "error") {
+		markNonStreamingSSECyber(c, payload, partial)
+	}
+	return partial
+}
+
+func markNonStreamingSSECyber(c *gin.Context, payload []byte, partial *openaiNonStreamingResult) bool {
+	if hit, code, message := detectOpenAICyberPolicy(payload); hit {
+		mark := CyberPolicyMark{Code: code, Message: message, Body: truncateString(string(payload), 4096), UpstreamStatus: http.StatusOK}
+		if partial != nil {
+			mark.UpstreamInTok = partial.usage.InputTokens
+			mark.UpstreamOutTok = partial.usage.OutputTokens
+		}
+		MarkOpsCyberPolicy(c, mark)
+		return true
+	}
+	return false
+}
+
+// Both Responses bridges must account for the original frames before deciding
+// whether a failed turn is replayable. Cyber refusals also need a zero-cost row.
+func (s *OpenAIGatewayService) nonStreamingSSEFailure(c *gin.Context, resp *http.Response, account *Account, body, terminalType string, payload []byte, mappedModel string, passthrough, outputIncludesReasoning bool) (*openaiNonStreamingResult, error) {
+	partial := s.partialNonStreamingSSE(account, body, outputIncludesReasoning)
+	msg := extractOpenAISSEErrorMessage(payload)
+	if msg == "" {
+		msg = "Upstream compact response failed"
+	}
+	if markNonStreamingSSECyber(c, payload, partial) {
+		return partial, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+	}
+	if compactErr := newOpenAICompactFallbackSignal(c, payload, msg); compactErr != nil {
+		return partial, compactErr
+	}
+	if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, passthrough, terminalType, payload, msg, mappedModel); failoverErr != nil {
+		return partial, failoverErr
+	}
+	return partial, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+}
+
 func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
 	bodyText := string(body)
 	outputIncludesReasoning := s.openRouterNativeResponsesOutputIncludesReasoning(c, account, originalModel, mappedModel)
@@ -1987,17 +2076,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	}
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
-		msg := extractOpenAISSEErrorMessage(terminalPayload)
-		if msg == "" {
-			msg = "Upstream compact response failed"
-		}
-		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
-			return nil, compactErr
-		}
-		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
-			return nil, failoverErr
-		}
-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+		return s.nonStreamingSSEFailure(c, resp, account, bodyText, terminalType, terminalPayload, mappedModel, false, outputIncludesReasoning)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 	if !ok && terminalOK {
@@ -2006,7 +2085,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 
 	usage := s.parseSSEUsageFromBody(bodyText, outputIncludesReasoning)
 	if ok {
-		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse, outputIncludesReasoning); parsed {
+		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse, outputIncludesReasoning); parsed && (openAIUsageHasTokens(&parsedUsage) || !openAIUsageHasTokens(usage)) {
 			*usage = parsedUsage
 		}
 		// When the terminal event has an empty output array, reconstruct
@@ -2028,15 +2107,15 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		body = s.correctToolCallsInResponseBody(body)
 		restoredBody, restoreErr := restoreGrokResponsesClientToolPayload(c, body)
 		if restoreErr != nil {
-			return nil, fmt.Errorf("restore Grok Responses client tool response: %w", restoreErr)
+			return s.partialNonStreamingSSE(account, bodyText, outputIncludesReasoning), fmt.Errorf("restore Grok Responses client tool response: %w", restoreErr)
 		}
 		restoredBody, restoreErr = restoreOpenAIResponsesClientToolPayload(c, restoredBody)
 		if restoreErr != nil {
-			return nil, fmt.Errorf("restore OpenAI Responses client tool response: %w", restoreErr)
+			return s.partialNonStreamingSSE(account, bodyText, outputIncludesReasoning), fmt.Errorf("restore OpenAI Responses client tool response: %w", restoreErr)
 		}
 		restoredBody, restoreErr = restoreOpenAIResponsesNamespacePayload(c, restoredBody)
 		if restoreErr != nil {
-			return nil, fmt.Errorf("restore OpenAI namespace response: %w", restoreErr)
+			return s.partialNonStreamingSSE(account, bodyText, outputIncludesReasoning), fmt.Errorf("restore OpenAI namespace response: %w", restoreErr)
 		}
 		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
 		restoredBody = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)

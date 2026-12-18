@@ -277,9 +277,13 @@ func (s *GatewayService) ForwardAsResponses(
 				Kind:               "signature_error",
 				Message:            extractUpstreamErrorMessage(respBody),
 			})
-			if retryResp, retryWireBody := s.retryAnthropicBodyAfterThinkingError(
+			retryResp, retryWireBody, retryErr := s.retryAnthropicBodyAfterThinkingError(
 				ctx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode, proxyURL,
-			); retryResp != nil {
+			)
+			if retryErr != nil {
+				return nil, retryErr
+			}
+			if retryResp != nil {
 				resp = retryResp
 				if resp.StatusCode < 400 {
 					forwardedBody = retryWireBody

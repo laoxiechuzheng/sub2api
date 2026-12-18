@@ -206,6 +206,10 @@ type UsageTokens struct {
 	ImageOutputTokens      int
 }
 
+func (t UsageTokens) contextSize() int {
+	return t.InputTokens + t.CacheCreationTokens + t.CacheReadTokens
+}
+
 // CostBreakdown 费用明细
 type CostBreakdown struct {
 	InputCost                 float64 // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
@@ -218,6 +222,20 @@ type CostBreakdown struct {
 	ActualCost                float64 // 应用倍率后的实际费用
 	BillingMode               string  // 计费模式（"token"/"per_request"/"image"），由 CalculateCostUnified 填充
 	LongContextBillingApplied bool
+}
+
+func (c *CostBreakdown) addTurnCost(turnCost *CostBreakdown) {
+	c.InputCost += turnCost.InputCost
+	c.ImageInputCost += turnCost.ImageInputCost
+	c.OutputCost += turnCost.OutputCost
+	c.ImageOutputCost += turnCost.ImageOutputCost
+	c.CacheCreationCost += turnCost.CacheCreationCost
+	c.CacheReadCost += turnCost.CacheReadCost
+	c.TotalCost += turnCost.TotalCost
+	c.ActualCost += turnCost.ActualCost
+	if turnCost.LongContextBillingApplied {
+		c.LongContextBillingApplied = true
+	}
 }
 
 func applyCostBreakdownMultiplier(cost *CostBreakdown, multiplier float64) {
@@ -1944,7 +1962,7 @@ func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, 
 
 // calculateTokenCost 按 token 区间计费
 func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input CostInput) (*CostBreakdown, error) {
-	totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
+	totalContext := input.Tokens.contextSize()
 
 	// 分组开关是统一入口；账号 API 开关保留为额外开启能力，但 false 不否决分组配置。
 	contextTierPricingEnabled := resolved.longContextPricingEnabled
@@ -2214,7 +2232,7 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 	}
 
 	if unitPrice == 0 {
-		totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
+		totalContext := input.Tokens.contextSize()
 		unitPrice = input.Resolver.GetRequestTierPriceByContext(resolved, totalContext)
 	}
 

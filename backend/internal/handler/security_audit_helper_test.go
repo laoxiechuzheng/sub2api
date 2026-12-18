@@ -9,6 +9,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -179,4 +180,19 @@ func (e *turnCountingEngine) Evaluate(context.Context, securityaudit.Request) (*
 		return e.decisions[call-1], nil
 	}
 	return &securityaudit.PromptDecision{Kind: securityaudit.DecisionAllow, AllowNextStage: true}, nil
+}
+
+func TestVideoFrameAuditStopsFallback(t *testing.T) {
+	for _, kind := range []securityaudit.DecisionKind{securityaudit.DecisionBlock, securityaudit.DecisionUnavailable} {
+		t.Run(string(kind), func(t *testing.T) {
+			engine := &turnCountingEngine{mode: securityaudit.ModeBlocking, decisions: []*securityaudit.PromptDecision{{Kind: kind, AllowNextStage: false}}}
+			h := &OpenAIGatewayHandler{securityAuditCoordinator: securityaudit.NewCoordinator(nil, engine)}
+			c, rec := securityAuditErrorTestContext(t)
+			moderate := h.buildVideoFrameModerator(c, zap.NewNop(), nil, middleware2.AuthSubject{UserID: 7}, "gpt-test")
+			require.Error(t, moderate(c.Request.Context(), []string{"data:image/png;base64,AAAA"}))
+			require.Equal(t, promptGuardDecision(kind).HTTPStatus, rec.Code)
+			require.True(t, service.IsOpsRequestScopedError(c))
+			require.Equal(t, service.OpsClientBusinessLimitedReasonLocalPolicyDenied, service.OpsClientBusinessLimitedReason(c))
+		})
+	}
 }

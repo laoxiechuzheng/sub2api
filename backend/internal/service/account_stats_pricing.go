@@ -227,9 +227,12 @@ func calculatePerRequestStatsCost(pricing *ChannelModelPricing, requestCount int
 // If the pricing has intervals, find the matching interval by total token count
 // and use its prices instead of the flat pricing fields.
 func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *float64 {
+	return calculateTokenStatsCostAtInterval(pricing, tokens, tokens.contextSize()+tokens.OutputTokens)
+}
+
+func calculateTokenStatsCostAtInterval(pricing *ChannelModelPricing, tokens UsageTokens, totalTokens int) *float64 {
 	p := pricing
 	if len(pricing.Intervals) > 0 {
-		totalTokens := tokens.InputTokens + tokens.OutputTokens + tokens.CacheCreationTokens + tokens.CacheReadTokens
 		if iv := FindMatchingInterval(pricing.Intervals, totalTokens); iv != nil {
 			p = &ChannelModelPricing{
 				InputPrice:         iv.InputPrice,
@@ -304,6 +307,147 @@ func applyAccountStatsCost(
 	usageLog.AccountStatsCost = resolveAccountStatsCost(
 		ctx, cs, bs, accountID, groupID, model, tokens, requestCount, totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEffort,
 	)
+}
+
+type accountStatsTurn interface {
+	accountStatsPricing(defaultTier string) (tokens UsageTokens, intervalTokens int, tier string)
+}
+
+func (u OpenAIUsage) accountStatsPricing(defaultTier string) (UsageTokens, int, string) {
+	tokens := u.billingUsageTokens()
+	if u.HasBillingServiceTier {
+		defaultTier = u.BillingServiceTier
+	}
+	// Keep existing OpenAI custom rules based on total tokens.
+	return tokens, tokens.contextSize() + tokens.OutputTokens, defaultTier
+}
+
+func (u ClaudeUsage) accountStatsPricing(defaultTier string) (UsageTokens, int, string) {
+	tokens := u.billingUsageTokens()
+	// Kiro WebSearch selects each interval by input context alone.
+	return tokens, tokens.contextSize(), defaultTier
+}
+
+// applyAccountStatsCostWithTurns evaluates account stats cost per turn when a
+// single downstream request executed multiple internal turns (such as server-side
+// video_read), preventing aggregate token counts from crossing long-context tiers
+// while still charging per-request rules and ApplyPricingToAccountStats once.
+func applyAccountStatsCostWithTurns[T accountStatsTurn](
+	ctx context.Context,
+	usageLog *UsageLog,
+	cs *ChannelService, bs *BillingService,
+	accountID int64, groupID int64,
+	upstreamModel, requestedModel string,
+	tokens UsageTokens,
+	turnUsages []T,
+	totalCost float64,
+	pricingAt time.Time,
+	longContextPricingEnabled bool,
+	upstreamPriceFactor float64,
+) {
+	if len(turnUsages) == 0 {
+		applyAccountStatsCost(
+			ctx, usageLog, cs, bs, accountID, groupID, upstreamModel, requestedModel,
+			tokens, totalCost, pricingAt, longContextPricingEnabled, upstreamPriceFactor,
+		)
+		return
+	}
+	model := upstreamModel
+	if model == "" {
+		model = requestedModel
+	}
+	if cs == nil || model == "" {
+		return
+	}
+	channel, err := cs.GetChannelForGroup(ctx, groupID)
+	if err != nil || channel == nil {
+		return
+	}
+	requestCount := 1
+	if usageLog != nil && usageLog.ImageCount > 0 {
+		requestCount = usageLog.ImageCount
+	}
+	serviceTier := ""
+	reasoningEffort := ""
+	if usageLog != nil && usageLog.ServiceTier != nil {
+		serviceTier = *usageLog.ServiceTier
+	}
+	if usageLog != nil && usageLog.ReasoningEffort != nil {
+		reasoningEffort = *usageLog.ReasoningEffort
+	}
+	platform := cs.GetGroupPlatform(ctx, groupID)
+
+	modelLower := strings.ToLower(model)
+	for _, rule := range channel.AccountStatsPricingRules {
+		if !matchAccountStatsRule(&rule, accountID, groupID) {
+			continue
+		}
+		pricing := findPricingForModel(rule.Pricing, platform, modelLower)
+		if pricing == nil {
+			continue
+		}
+		effortMult := reasoningEffortBillingMultiplier(reasoningEffort, pricing.ReasoningEffortMultipliers)
+		switch pricing.BillingMode {
+		case BillingModePerRequest, BillingModeImage, BillingModeVideo:
+			// Use the same largest individual context for Kiro per-request
+			// intervals. Leave existing OpenAI and media rules unchanged.
+			if pricing.BillingMode == BillingModePerRequest && len(pricing.Intervals) > 0 {
+				if turns, ok := any(turnUsages).([]ClaudeUsage); ok {
+					iv := pricing.GetIntervalForContext(maxClaudeTurnTokens(turns).contextSize())
+					if iv != nil && iv.PerRequestPrice != nil && *iv.PerRequestPrice > 0 {
+						pricing = &ChannelModelPricing{PerRequestPrice: iv.PerRequestPrice}
+					}
+				}
+			}
+			cost := calculatePerRequestStatsCost(pricing, requestCount)
+			if cost != nil {
+				*cost *= effortMult
+				usageLog.AccountStatsCost = cost
+				return
+			}
+		default:
+			var sum float64
+			var anyPositive bool
+			for _, turn := range turnUsages {
+				turnTokens, intervalTokens, _ := turn.accountStatsPricing(serviceTier)
+				if c := calculateTokenStatsCostAtInterval(pricing, turnTokens, intervalTokens); c != nil {
+					sum += *c * effortMult
+					anyPositive = true
+				}
+			}
+			if anyPositive && sum > 0 {
+				usageLog.AccountStatsCost = &sum
+				return
+			}
+		}
+		break
+	}
+
+	if channel.ApplyPricingToAccountStats {
+		if totalCost > 0 {
+			cost := totalCost
+			usageLog.AccountStatsCost = &cost
+		}
+		return
+	}
+
+	if bs != nil {
+		var sum float64
+		var anyPositive bool
+		for _, turn := range turnUsages {
+			turnTokens, _, turnTier := turn.accountStatsPricing(serviceTier)
+			if c := tryModelFilePricing(bs, model, turnTokens, turnTier, pricingAt, longContextPricingEnabled, reasoningEffort); c != nil {
+				if upstreamPriceFactor > 0 {
+					*c *= upstreamPriceFactor
+				}
+				sum += *c
+				anyPositive = true
+			}
+		}
+		if anyPositive && sum > 0 {
+			usageLog.AccountStatsCost = &sum
+		}
+	}
 }
 
 // accountStatsLongContextPricingEnabled 判断账号统计成本是否计入长上下文阶梯。

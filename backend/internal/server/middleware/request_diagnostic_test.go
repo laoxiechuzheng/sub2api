@@ -257,7 +257,7 @@ func TestRequestDiagnosticMiddlewareGzipCapturesDecodedOriginalJSON(t *testing.T
 
 func TestRequestDiagnosticMiddlewareNonJSONDoesNotWrapOrReadBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, contentType := range []string{"application/octet-stream", "multipart/form-data; boundary=fixture", "text/plain"} {
+	for _, contentType := range []string{"application/octet-stream", "multipart/form-data; boundary=fixture", "multipart/form-data; boundary=json-form-data", "text/plain"} {
 		t.Run(contentType, func(t *testing.T) {
 			svc, repo := newRequestDiagnosticMiddlewareService(t, true, 1<<20)
 			body := &requestDiagnosticMiddlewareBody{reader: strings.NewReader("fixture-binary-body")}

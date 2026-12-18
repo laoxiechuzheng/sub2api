@@ -22,6 +22,7 @@ var (
 
 type kiroWebSearchExecution struct {
 	ResponseBody []byte
+	TurnUsages   []ClaudeUsage
 	Usage        ClaudeUsage
 	RequestID    string
 }
@@ -166,14 +167,16 @@ func (s *GatewayService) streamKiroWebSearchAsAnthropic(
 
 		chunks, _, streamErr := func() ([][]byte, *kiropkg.StreamResult, error) {
 			defer func() { _ = resp.Body.Close() }()
-			return bufferKiroAnthropicStream(ctx, resp.Body, requestModel, inputTokens, streamCtx)
+			readCtx, release := detachStreamUpstreamContext(ctx, false)
+			defer release()
+			return bufferKiroAnthropicStream(readCtx, resp.Body, requestModel, inputTokens, streamCtx)
 		}()
 		if streamErr != nil {
 			return streamErr
 		}
 
 		analysis := kiropkg.AnalyzeBufferedStream(chunks)
-		if analysis.HasWebSearchToolUse && strings.TrimSpace(analysis.WebSearchQuery) != "" && iteration+1 < kiroMaxWebSearchIterations {
+		if ctx.Err() == nil && analysis.HasWebSearchToolUse && strings.TrimSpace(analysis.WebSearchQuery) != "" && iteration+1 < kiroMaxWebSearchIterations {
 			filtered := kiropkg.FilterChunksForClient(chunks, analysis.WebSearchToolUseIndex, nextContentBlockIndex)
 			if err := writeSSEChunks(w, filtered); err != nil {
 				return err
@@ -219,16 +222,22 @@ func (s *GatewayService) executeKiroWebSearch(ctx context.Context, account *Acco
 	inputTokens := estimateKiroInputTokens(ctx, s.kiroMeteringAlgorithm(ctx), anthropicBody)
 	currentToolUseID := "srvtoolu_" + kiropkg.GenerateToolUseID()
 	searches := make([]kiropkg.SearchIndicator, 0, 2)
-	requestID := ""
-	var cacheUsage *kiroCacheEmulationUsage
-	cacheUsageResolved := false
+	// A later MCP call can be canceled before the next inference starts.
+	// Only completed generations contribute to this request's single bill.
+	var completed *kiroWebSearchExecution
 
 	for iteration := 0; iteration < kiroMaxWebSearchIterations; iteration++ {
+		if err := ctx.Err(); err != nil {
+			return completed, err
+		}
 		s.prefetchKiroWebSearchDescription(ctx, account, token)
 
 		results, nextToken, mcpErr := s.callKiroWebSearchMCP(ctx, account, token, query)
 		if strings.TrimSpace(nextToken) != "" {
 			token = nextToken
+		}
+		if err := ctx.Err(); err != nil {
+			return completed, err
 		}
 		if mcpErr != nil {
 			results = nil
@@ -241,48 +250,65 @@ func (s *GatewayService) executeKiroWebSearch(ctx context.Context, account *Acco
 
 		currentBody, err = kiropkg.InjectToolResultsClaude(currentBody, currentToolUseID, query, results)
 		if err != nil {
+			if completed != nil {
+				return completed, err
+			}
 			return nil, errKiroWebSearchFallback
 		}
 
-		resp, _, err := s.executeKiroUpstream(ctx, account, currentBody, mappedModel, requestModel, token, headers)
+		resp, _, err := s.executeKiroUpstreamWithPolicy(ctx, account, nil, currentBody, mappedModel, requestModel, token, headers, completed != nil)
 		if err != nil {
-			return nil, err
+			return completed, err
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, &kiroWebSearchHTTPError{Response: resp}
+			return completed, &kiroWebSearchHTTPError{Response: resp}
 		}
 
 		parseResult, parseErr := func() (*kiropkg.ParseResult, error) {
 			defer func() { _ = resp.Body.Close() }()
-			if !cacheUsageResolved {
-				cacheUsage = s.buildKiroCacheEmulationUsage(ctx, account, group, anthropicBody, mappedModel, inputTokens)
-				cacheUsageResolved = true
+			requestCtx := kiropkg.KiroRequestContext{
+				TokenizerAlgorithm: s.kiroMeteringAlgorithm(ctx),
+				UpstreamModelID:    resolveKiroUpstreamModel(mappedModel),
 			}
-			return kiropkg.ParseNonStreamingEventStreamWithContext(resp.Body, requestModel, kiropkg.KiroRequestContext{
-				CacheEmulationUsage:  cacheUsage.toKiroUsage(),
-				EstimatedInputTokens: inputTokens,
-				TokenizerAlgorithm:   s.kiroMeteringAlgorithm(ctx),
-				UpstreamModelID:      resolveKiroUpstreamModel(mappedModel),
-			})
+			// The original prompt estimate and simulated cache split belong to
+			// the first generation only. Later turns contribute their own usage.
+			if iteration == 0 {
+				cacheUsage := s.buildKiroCacheEmulationUsage(ctx, account, group, anthropicBody, mappedModel, inputTokens)
+				requestCtx.CacheEmulationUsage = cacheUsage.toKiroUsage()
+				requestCtx.EstimatedInputTokens = inputTokens
+			}
+			return kiropkg.ParseNonStreamingEventStreamWithContext(resp.Body, requestModel, requestCtx)
 		}()
 		if parseErr != nil {
-			return nil, parseErr
+			return completed, parseErr
 		}
-		if requestID == "" {
-			requestID = buildKiroRequestID(resp)
+		if completed == nil {
+			completed = &kiroWebSearchExecution{}
 		}
+		if completed.RequestID == "" {
+			completed.RequestID = buildKiroRequestID(resp)
+		}
+		turn := kiroUsageToClaude(parseResult.Usage, 0)
+		completed.TurnUsages = append(completed.TurnUsages, turn)
+		completed.Usage.InputTokens += turn.InputTokens
+		completed.Usage.OutputTokens += turn.OutputTokens
+		completed.Usage.CacheReadInputTokens += turn.CacheReadInputTokens
+		completed.Usage.CacheCreationInputTokens += turn.CacheCreationInputTokens
+		completed.Usage.CacheCreation5mTokens += turn.CacheCreation5mTokens
+		completed.Usage.CacheCreation1hTokens += turn.CacheCreation1hTokens
+		completed.Usage.KiroCredits += turn.KiroCredits
 
 		nextToolUseID, nextQuery, hasNext := kiropkg.ExtractWebSearchToolUseFromResponse(parseResult.ResponseBody)
+		if hasNext && ctx.Err() != nil {
+			return completed, ctx.Err()
+		}
 		if !hasNext || strings.TrimSpace(nextQuery) == "" || iteration+1 >= kiroMaxWebSearchIterations {
 			finalBody, injectErr := kiropkg.InjectSearchIndicatorsInResponse(parseResult.ResponseBody, searches)
 			if injectErr == nil {
 				parseResult.ResponseBody = finalBody
 			}
-			return &kiroWebSearchExecution{
-				ResponseBody: parseResult.ResponseBody,
-				Usage:        kiroUsageToClaude(parseResult.Usage, inputTokens),
-				RequestID:    requestID,
-			}, nil
+			completed.ResponseBody = parseResult.ResponseBody
+			return completed, nil
 		}
 
 		query = nextQuery
@@ -292,7 +318,7 @@ func (s *GatewayService) executeKiroWebSearch(ctx context.Context, account *Acco
 		currentToolUseID = nextToolUseID
 	}
 
-	return nil, fmt.Errorf("kiro web search exceeded max iterations")
+	return completed, fmt.Errorf("kiro web search exceeded max iterations")
 }
 
 func (s *GatewayService) prefetchKiroWebSearchDescription(ctx context.Context, account *Account, token string) {
@@ -405,6 +431,9 @@ func (s *GatewayService) doKiroMCPJSONRequest(ctx context.Context, account *Acco
 	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
 
 	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, currentToken, err
+		}
 		if err := s.checkKiroCooldown(ctx, stateKey); err != nil {
 			if failoverErr := asKiroCooldownFailoverError(err); failoverErr != nil {
 				return nil, currentToken, failoverErr
@@ -442,6 +471,9 @@ func (s *GatewayService) doKiroMCPJSONRequest(ctx context.Context, account *Acco
 			if s.kiroTokenProvider == nil {
 				resp.Body = io.NopCloser(strings.NewReader(string(respBody)))
 				return resp, currentToken, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, currentToken, err
 			}
 			refreshedToken, refreshErr := s.kiroTokenProvider.ForceRefreshAccessToken(ctx, account)
 			if refreshErr != nil {

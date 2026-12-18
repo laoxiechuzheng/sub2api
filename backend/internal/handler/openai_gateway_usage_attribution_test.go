@@ -18,6 +18,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/requestdiagnostic"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -421,6 +422,69 @@ func TestOpenAICyberPartialResultBilledOnce(t *testing.T) {
 	}
 }
 
+func TestOpenAIResponsesVideoReadPartialTurnSettlement(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		err         error
+		cyber       bool
+		wantReports int
+	}{
+		{name: "cyber", err: openaivideo.NewTurnError("cyber policy"), cyber: true},
+		{name: "moderation", err: openaivideo.NewModerationError(http.StatusForbidden, "frame rejected")},
+		{name: "turn", err: openaivideo.NewFrameBudgetExceededError()},
+		{name: "client disconnect", err: context.Canceled},
+		{name: "disconnect flag", err: io.ErrClosedPipe},
+		{name: "upstream failure", err: openaivideo.ErrIdleTimeout, wantReports: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h, c, rec, repo, trace := newUsageAttributionHandler(t, &usageAttributionUpstream{}, nil, "responses", false)
+			h.cfg.RunMode = config.RunModeStandard
+			billing := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, h.cfg, nil)
+			t.Cleanup(billing.Stop)
+			h.billingCacheService = billing
+
+			// Simulate the bridge returning first-turn usage when the second turn fails.
+			first := service.OpenAIUsage{InputTokens: 11, OutputTokens: 3, HasTurnServiceTier: true, ObservedServiceTier: "default"}
+			partial := &service.OpenAIForwardResult{RequestID: "video-turn", Model: "gpt-4o", Usage: first, TurnUsages: []service.OpenAIUsage{first}}
+			calls := 0
+			h.forwardResponses = func(_ context.Context, c *gin.Context, _ *service.Account, _ []byte) (*service.OpenAIForwardResult, error) {
+				calls++
+				// Enable reporting after selection to isolate the handling of the error.
+				service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+				if tt.err == context.Canceled {
+					ctx, cancel := context.WithCancel(c.Request.Context())
+					c.Request = c.Request.WithContext(ctx)
+					cancel()
+				}
+				partial.ClientDisconnect = tt.err == io.ErrClosedPipe
+				if tt.cyber {
+					service.MarkOpsCyberPolicy(c, service.CyberPolicyMark{Message: "second turn blocked"})
+				}
+				return partial, tt.err
+			}
+			h.Responses(c)
+			require.Equal(t, 1, calls, rec.Body.String())
+			require.True(t, trace.UsageCommitted())
+			got := waitUsageAttribution(t, repo)
+			require.EqualValues(t, 1, repo.calls.Load())
+			require.Equal(t, tt.cyber, got.log.RequestType == service.RequestTypeCyberBlocked)
+			require.Equal(t, 11, got.log.InputTokens)
+			require.Equal(t, 3, got.log.OutputTokens)
+			const expected = 11*2e-6 + 3*8e-6
+			require.InDelta(t, expected, got.log.ActualCost, 1e-12)
+			if tt.cyber {
+				// Billing resolves each turn's tier in place on its own snapshot.
+				require.Equal(t, first, partial.TurnUsages[0])
+			}
+			require.Equal(t, tt.wantReports, h.gatewayService.SnapshotOpenAIAccountSchedulerMetrics().RuntimeStatsAccountCount)
+			repo.billing.mu.Lock()
+			defer repo.billing.mu.Unlock()
+			require.Len(t, repo.billing.commands, 1)
+			require.InDelta(t, expected, repo.billing.commands[0].BalanceCost, 1e-12)
+		})
+	}
+}
+
 func TestOpenAICyberPartialCachedUsageBilledOnce(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
 		t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
@@ -631,5 +695,58 @@ func TestNonStreamingPassthroughPartialUsageBilledOnce(t *testing.T) {
 			require.Len(t, repo.billing.commands, 1)
 			require.InDelta(t, 11*2e-6+3*8e-6, repo.billing.commands[0].BalanceCost, 1e-12)
 		})
+	}
+}
+
+func TestNonStreamingSSESettlement(t *testing.T) {
+	const early = `data: {"type":"response.in_progress","response":{"usage":{"input_tokens":120}}}` + "\n\n"
+	for _, passthrough := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, frames  string
+			input, output int
+			cyber         bool
+			readErr       error
+		}{
+			{"failed then reset", usageAttributionFailed, 11, 3, false, syscall.ECONNRESET},
+			{"cyber then unexpected EOF", `data: {"type":"response.failed","response":{"error":{"code":"cyber_policy","message":"blocked"}}}` + "\r\n\r\n", 0, 0, true, io.ErrUnexpectedEOF},
+			{"positive failure", usageAttributionFailed, 11, 3, false, nil},
+			{"early failure", early + `data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"retry"}}}` + "\n\n", 120, 0, false, nil},
+			{"zero cyber", `data: {"type":"response.failed","response":{"error":{"code":"cyber_policy","message":"blocked"}}}` + "\n\n", 0, 0, true, nil},
+			{"missing", early + strings.Replace(usageAttributionCompleted, `,"usage":{"input_tokens":11,"output_tokens":3}`, "", 1), 120, 0, false, nil},
+			{"empty", early + strings.Replace(usageAttributionCompleted, `"input_tokens":11,"output_tokens":3`, "", 1), 120, 0, false, nil},
+			{"explicit zero", early + strings.Replace(usageAttributionCompleted, `"input_tokens":11,"output_tokens":3`, `"input_tokens":0,"output_tokens":0`, 1), 120, 0, false, nil},
+			{"positive final", early + usageAttributionCompleted, 11, 3, false, nil},
+		} {
+			t.Run(fmt.Sprintf("pass=%t/%s", passthrough, tc.name), func(t *testing.T) {
+				upstream := &usageAttributionUpstream{body: tc.frames, readErr: tc.readErr}
+				h, c, rec, repo, trace := newUsageAttributionHandler(t, upstream, nil, "responses", passthrough)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","stream":false,"input":"hello"}`)).WithContext(c.Request.Context())
+				c.Request.Header.Set("Content-Type", "application/json")
+				h.cfg.RunMode = config.RunModeStandard
+				billing := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, h.cfg, nil)
+				t.Cleanup(billing.Stop)
+				h.billingCacheService = billing
+				h.Responses(c)
+				if tc.readErr != nil {
+					require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
+				}
+				require.EqualValues(t, 1, upstream.calls.Load(), rec.Body.String())
+				require.Equal(t, tc.cyber, service.GetOpsCyberPolicy(c) != nil)
+				require.True(t, trace.UsageCommitted())
+				got := waitUsageAttribution(t, repo)
+				require.EqualValues(t, 1, repo.calls.Load())
+				require.Equal(t, tc.cyber, got.log.RequestType == service.RequestTypeCyberBlocked)
+				require.Equal(t, tc.input, got.log.InputTokens)
+				require.Equal(t, tc.output, got.log.OutputTokens)
+				want := float64(tc.input)*2e-6 + float64(tc.output)*8e-6
+				require.InDelta(t, want, got.log.ActualCost, 1e-12)
+				repo.billing.mu.Lock()
+				defer repo.billing.mu.Unlock()
+				require.InDelta(t, 100-want, repo.billing.balance, 1e-12)
+				if want > 0 {
+					require.Len(t, repo.billing.commands, 1)
+				}
+			})
+		}
 	}
 }

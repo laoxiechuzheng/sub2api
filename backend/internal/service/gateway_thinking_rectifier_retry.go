@@ -22,7 +22,8 @@ import (
 // 返回值：
 //   - resp：整流后重发的响应，body 已重置为可读；StatusCode < 400 表示整流成功
 //   - wireBody：本次实际发给上游的 body（调用方据此重算 reasoning effort / 计费）
-//   - 两者均为 nil 表示没有可用的整流（请求体无变化，或构建/发送请求失败）
+//   - err：取消后不得发出新的重试，调用者直接结束本次请求
+//   - 三者均为 nil 表示没有可用的整流（请求体无变化，或构建/发送请求失败）
 func (s *GatewayService) retryAnthropicBodyAfterThinkingError(
 	ctx context.Context,
 	c *gin.Context,
@@ -34,11 +35,14 @@ func (s *GatewayService) retryAnthropicBodyAfterThinkingError(
 	reqStream bool,
 	mimicClaudeCode bool,
 	proxyURL string,
-) (*http.Response, []byte) {
+) (*http.Response, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	filteredBody := FilterThinkingBlocksForRetry(body, modelID)
 	if bytes.Equal(filteredBody, body) {
 		// 请求体没有任何可整流的内容：不发重复请求，交给调用方原有错误处理。
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	logger.LegacyPrintf("service.gateway", "[warn] Account %d: upstream rejected thinking blocks, retrying with rectified body", account.ID)
@@ -48,20 +52,27 @@ func (s *GatewayService) retryAnthropicBodyAfterThinkingError(
 	releaseRetryCtx()
 	if err != nil {
 		logger.LegacyPrintf("service.gateway", "Account %d: thinking rectifier retry build request failed: %v", account.ID, err)
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	retryResp, err := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	profile := s.tlsFPProfileService.ResolveTLSProfile(account)
+	if err := ctx.Err(); err != nil {
+		if retryReq.Body != nil {
+			_ = retryReq.Body.Close()
+		}
+		return nil, nil, err
+	}
+	retryResp, err := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, profile)
 	if err != nil {
 		if retryResp != nil && retryResp.Body != nil {
 			_ = retryResp.Body.Close()
 		}
 		logger.LegacyPrintf("service.gateway", "Account %d: thinking rectifier retry failed: %v", account.ID, err)
-		return nil, nil
+		return nil, nil, nil
 	}
 	if retryResp.StatusCode < http.StatusBadRequest {
 		logger.LegacyPrintf("service.gateway", "Account %d: thinking rectifier retry succeeded (blocks rectified)", account.ID)
-		return retryResp, retryWireBody
+		return retryResp, retryWireBody, nil
 	}
 
 	// 整流后仍失败：把 body 读回来重建，交给调用方原有的错误处理 / failover 逻辑，
@@ -70,5 +81,5 @@ func (s *GatewayService) retryAnthropicBodyAfterThinkingError(
 	_ = retryResp.Body.Close()
 	retryResp.Body = io.NopCloser(bytes.NewReader(retryRespBody))
 	logger.LegacyPrintf("service.gateway", "Account %d: thinking rectifier retry still failed (%d)", account.ID, retryResp.StatusCode)
-	return retryResp, retryWireBody
+	return retryResp, retryWireBody, nil
 }

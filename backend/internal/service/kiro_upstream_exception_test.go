@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	kiropkg "github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -266,4 +268,71 @@ func TestForwardKiroNonStreamExceptionReturns400(t *testing.T) {
 	require.Nil(t, result)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Equal(t, kiroInputTooLongMessage, gjson.Get(rec.Body.String(), "error.message").String())
+}
+
+type kiroDrainTailReader struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	tail   io.Reader
+	wait   bool
+}
+
+func (r *kiroDrainTailReader) Read(p []byte) (int, error) {
+	r.cancel()
+	if r.wait {
+		select {
+		case <-r.ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.tail.Read(p)
+}
+
+func TestKiroNonStreamDrainCredits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		wait    bool
+	}{
+		{"enabled", time.Hour, false}, {"disabled", 0, false}, {"expired", 40 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx, d := WithNonStreamDisconnectDrain(client, tc.timeout)
+			defer d.Stop()
+			c, _ := newKiroExceptionTestContext()
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
+			calls := 0
+			upstream := &systemOneHTTPUpstream{do: func(req *http.Request) (*http.Response, error) {
+				calls++
+				attempt, release := pkghttputil.NewUpstreamAttemptContext(req.Context(), time.Hour)
+				t.Cleanup(release)
+				tail := buildKiroEventStreamFrame(t, "meteringEvent", map[string]any{"meteringEvent": map[string]any{"usage": 0.3}})
+				reader := io.MultiReader(bytes.NewReader(buildKiroEventStreamFrame(t, "assistantResponseEvent", map[string]any{"assistantResponseEvent": map[string]any{"content": "ok"}})), &kiroDrainTailReader{attempt, cancel, bytes.NewReader(tail), tc.wait})
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(reader)}, nil
+			}}
+			svc := &GatewayService{httpUpstream: upstream, kiroCooldownStore: &stubKiroCooldownStore{}, tlsFPProfileService: &TLSFingerprintProfileService{}, cfg: &config.Config{}, rateLimitService: &RateLimitService{}}
+			account := &Account{ID: 31, Platform: PlatformKiro, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture"}}
+			body := []byte(`{"model":"claude-sonnet-4-6","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), domain.PlatformAnthropic)
+			require.NoError(t, err)
+			result, err := svc.Forward(ctx, c, account, parsed)
+			require.Equal(t, 1, calls)
+			if tc.timeout > 0 && !tc.wait {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.InDelta(t, 0.3, result.Usage.KiroCredits, 1e-9)
+			} else {
+				require.Error(t, err)
+				require.Nil(t, result)
+			}
+			_, _, err = svc.doKiroMCPJSONRequest(ctx, account, "https://example.invalid", nil, "fixture")
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 1, calls)
+		})
+	}
 }

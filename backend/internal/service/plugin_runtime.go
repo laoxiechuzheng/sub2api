@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	pluginv1 "github.com/Wei-Shaw/sub2api/pkg/pluginapi/v1"
 	hclog "github.com/hashicorp/go-hclog"
 	hcplugin "github.com/hashicorp/go-plugin"
@@ -275,7 +276,9 @@ func (r *pluginRuntime) roundTrip(ctx context.Context, request *http.Request, pr
 	if request == nil || request.URL == nil || account == nil {
 		return nil, errors.New("插件出站请求参数不完整")
 	}
-	streamCtx, cancel := context.WithCancel(ctx)
+	// The drain budget covers both the first Recv and the response body.
+	// On success pluginResponseBody.Close takes ownership of cancel.
+	streamCtx, cancel := pkghttputil.NewUpstreamAttemptContext(ctx, 0)
 	stream, err := r.api.Forward(streamCtx)
 	if err != nil {
 		cancel()

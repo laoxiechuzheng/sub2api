@@ -32,13 +32,11 @@ func readUpstreamResponseBodyLimited(reader io.Reader, maxBytes int64) ([]byte, 
 	}
 
 	body, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
+	// Enforce the cap even if the final read returned bytes and an error together.
 	if int64(len(body)) > maxBytes {
 		return nil, fmt.Errorf("%w: limit=%d", ErrUpstreamResponseBodyTooLarge, maxBytes)
 	}
-	return body, nil
+	return body, err
 }
 
 // TooLargeWriter 在响应超限时向客户端写格式化的错误响应。
@@ -47,18 +45,25 @@ type TooLargeWriter func(c *gin.Context)
 // ReadUpstreamResponseBody 读取上游非流式响应体。
 // 超限时自动记录 ops error 并调用 onTooLarge 向客户端写错误。
 func ReadUpstreamResponseBody(reader io.Reader, cfg *config.Config, c *gin.Context, onTooLarge TooLargeWriter) ([]byte, error) {
-	maxBytes := resolveUpstreamResponseReadLimit(cfg)
-	body, err := readUpstreamResponseBodyLimited(reader, maxBytes)
+	body, err := readUpstreamResponseBodyPrefix(reader, cfg, c, onTooLarge)
 	if err != nil {
-		if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
-			setOpsUpstreamError(c, http.StatusBadGateway, "upstream response too large", "")
-			if onTooLarge != nil {
-				onTooLarge(c)
-			}
-		}
 		return nil, err
 	}
 	return body, nil
+}
+
+// Only the non-streaming Responses SSE bridges may recover complete events
+// before a transport error. An oversized body is never eligible for recovery.
+func readUpstreamResponseBodyPrefix(reader io.Reader, cfg *config.Config, c *gin.Context, onTooLarge TooLargeWriter) ([]byte, error) {
+	body, err := readUpstreamResponseBodyLimited(reader, resolveUpstreamResponseReadLimit(cfg))
+	if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+		setOpsUpstreamError(c, http.StatusBadGateway, "upstream response too large", "")
+		if onTooLarge != nil {
+			onTooLarge(c)
+		}
+		return nil, err
+	}
+	return body, err
 }
 
 // anthropicTooLargeError 以 Anthropic Messages API 格式写入超限错误。

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -147,5 +148,121 @@ func TestV0222GatewayRetryRectificationBeforeAccountPolicy(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestGatewayCanceledRectifierDoesNotResend(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		cancelAt      int
+	}{
+		{"signature", "Invalid signature in thinking block", 1},
+		{"tool signature", "Invalid signature in tool_use", 2},
+		{"budget", "thinking.budget_tokens: Input should be greater than 1024", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx, d := WithNonStreamDisconnectDrain(client, time.Hour)
+			defer d.Stop()
+			c := v0222FastPathContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
+			calls := 0
+			upstream := &systemOneHTTPUpstream{do: func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == tc.cancelAt {
+					cancel()
+				}
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"type":"error","error":{"type":"invalid_request_error","message":%q}}`, tc.message)))}, nil
+			}}
+			cfg := &config.Config{}
+			svc := &GatewayService{cfg: cfg, httpUpstream: upstream, settingService: NewSettingService(&settingRepoStub{values: map[string]string{}}, cfg), rateLimitService: &RateLimitService{cfg: cfg}}
+			account := &Account{ID: 123, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "fixture"}}
+			body := []byte(`{"model":"claude-sonnet-4-6","stream":false,"max_tokens":2048,"messages":[{"role":"user","content":"hi"}]}`)
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+			require.NoError(t, err)
+			result, err := svc.Forward(ctx, c, account, parsed)
+			require.Equal(t, tc.cancelAt, calls)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, result)
+		})
+	}
+}
+
+func TestConvertedNonStreamDrainUsesClientBudget(t *testing.T) {
+	for _, endpoint := range []string{"responses", "chat/completions", "messages", "kiro"} {
+		t.Run(endpoint, func(t *testing.T) {
+			client, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx, drain := WithNonStreamDisconnectDrain(client, 50*time.Millisecond)
+			defer drain.Stop()
+			c := v0222FastPathContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, nil).WithContext(ctx)
+			calls := 0
+			upstream := &systemOneHTTPUpstream{do: func(req *http.Request) (*http.Response, error) {
+				calls++
+				attempt, release := pkghttputil.NewUpstreamAttemptContext(req.Context(), time.Hour)
+				defer release()
+				cancel()
+				require.NoError(t, attempt.Err())
+				require.Eventually(t, func() bool { return attempt.Err() != nil }, time.Second, 5*time.Millisecond)
+				return nil, context.Canceled
+			}}
+			cfg := &config.Config{}
+			svc := &GatewayService{cfg: cfg, httpUpstream: upstream, kiroCooldownStore: &stubKiroCooldownStore{}}
+			account := &Account{ID: 123, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture"}}
+			var err error
+			switch endpoint {
+			case "chat/completions":
+				_, err = svc.ForwardAsChatCompletions(ctx, c, account, []byte(`{"model":"claude-sonnet-4-6","stream":false,"messages":[{"role":"user","content":"hello"}]}`), nil)
+			case "messages":
+				account.Platform = PlatformOpenAI
+				account.Credentials["api_protocol"] = APIProtocolResponses
+				gw := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+				_, err = gw.ForwardAsAnthropic(ctx, c, account, []byte(`{"model":"gpt-4o","stream":false,"max_tokens":10,"messages":[{"role":"user","content":"hello"}]}`), "", "")
+			default:
+				if endpoint == "kiro" {
+					account.Platform = PlatformKiro
+				}
+				_, err = svc.ForwardAsResponses(ctx, c, account, []byte(`{"model":"claude-sonnet-4-6","stream":false,"input":"hello"}`), nil)
+			}
+			require.Error(t, err)
+			require.Equal(t, 1, calls, err)
+		})
+	}
+}
+
+func TestConvertedThinkingRectifierCanceledBeforeRetry(t *testing.T) {
+	for _, endpoint := range []string{"responses", "chat/completions"} {
+		t.Run(endpoint, func(t *testing.T) {
+			client, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx, drain := WithNonStreamDisconnectDrain(client, time.Hour)
+			defer drain.Stop()
+			c := v0222FastPathContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, nil).WithContext(ctx)
+			calls := 0
+			upstream := &systemOneHTTPUpstream{do: func(req *http.Request) (*http.Response, error) {
+				calls++
+				_ = req.Body.Close()
+				if calls == 1 {
+					cancel()
+					return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(assistantThinkingTailErrorBody())))}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(thinkingTailAnthropicTextStream()))}, nil
+			}}
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{ID: 711, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture"}}
+			var result *ForwardResult
+			var err error
+			if endpoint == "responses" {
+				result, err = svc.ForwardAsResponses(ctx, c, account, []byte(`{"model":"claude-sonnet-4-6","stream":false,"input":"continue","reasoning":{"effort":"high"}}`), nil)
+			} else {
+				result, err = svc.ForwardAsChatCompletions(ctx, c, account, []byte(`{"model":"claude-sonnet-4-6","stream":false,"messages":[{"role":"user","content":"continue"}],"reasoning_effort":"high"}`), nil)
+			}
+			require.Equal(t, 1, calls)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, result)
+		})
 	}
 }

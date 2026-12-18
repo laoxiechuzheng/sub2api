@@ -66,7 +66,7 @@ func TestPrepareOpenAICompactFallbackRetryPreservesNativeTriggerAndContext(t *te
 
 func TestResolveOpenAICompactFallbackModelPrefersAccountMapping(t *testing.T) {
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "global-compact"}}}
-	account := &Account{Credentials: map[string]any{
+	account := &Account{Platform: PlatformOpenAI, Credentials: map[string]any{
 		"compact_model_mapping": map[string]any{"gpt-5.5": "account-compact"},
 	}}
 
@@ -522,6 +522,14 @@ func TestOpenAIPassthroughCompactFallbackSecondStreamFailureUsesStandardErrorPat
 }
 
 func TestNonStreamingPassthroughPartialUsage(t *testing.T) {
+	testNonStreamingCompactPartialUsage(t, true)
+}
+
+func TestNonStreamingCompactPartialUsage(t *testing.T) {
+	testNonStreamingCompactPartialUsage(t, false)
+}
+
+func testNonStreamingCompactPartialUsage(t *testing.T, passthrough bool) {
 	const body = `{"model":"gpt-5.5","stream":false,"input":[{"type":"compaction_trigger"}]}`
 	const failure = `"error":{"code":"context_length_exceeded","message":"context window exceeded"}`
 	const usage = `"usage":{"input_tokens":17,"output_tokens":4,"input_tokens_details":{"cached_tokens":3}}`
@@ -553,12 +561,31 @@ func TestNonStreamingPassthroughPartialUsage(t *testing.T) {
 			}
 			svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-5.4"}}, httpUpstream: upstream}
 			account, _ := compactFallbackManagedProxyAccount()
-			result, err := svc.forwardOpenAIPassthrough(context.Background(), c, account, []byte(body), []byte(body), "gpt-5.5", false, nil, false, time.Now())
+			var result *OpenAIForwardResult
+			var err error
+			switch {
+			case passthrough:
+				result, err = svc.forwardOpenAIPassthrough(context.Background(), c, account, []byte(body), []byte(body), "gpt-5.5", false, nil, false, time.Now())
+			case tt.restore:
+				// Forward resets the namespace map on entry, so exercise the converter directly.
+				partial, restoreErr := svc.handleSSEToJSON(upstream.responses[0], c, account, []byte(stream), "gpt-5.5", "gpt-5.5")
+				require.ErrorContains(t, restoreErr, "restore OpenAI namespace response")
+				require.NotNil(t, partial)
+				require.Equal(t, 17, partial.InputTokens)
+				return
+			default:
+				result, err = svc.Forward(context.Background(), c, account, []byte(body))
+			}
 			require.Error(t, err)
 			if tt.retry {
 				require.Len(t, upstream.bodies, 2)
 				require.Nil(t, result)
-				require.Equal(t, http.StatusBadRequest, c.Writer.Status())
+				if passthrough {
+					require.Equal(t, http.StatusBadRequest, c.Writer.Status())
+				} else {
+					var signal *openAICompactFallbackSignal
+					require.ErrorAs(t, err, &signal)
+				}
 				return
 			}
 			require.Len(t, upstream.bodies, 1)

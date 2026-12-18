@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -42,10 +43,11 @@ func RequestDiagnostic(svc *service.RequestDiagnosticService) gin.HandlerFunc {
 		c.Request = c.Request.WithContext(requestdiagnostic.WithCapture(ctx, capture))
 		defer func() { capture.Finish(c.Writer.Status()) }()
 
-		contentType := strings.ToLower(c.Request.Header.Get("Content-Type"))
+		contentType := strings.TrimSpace(c.Request.Header.Get("Content-Type"))
+		mediaType, _, parseErr := mime.ParseMediaType(contentType)
 		encoding := strings.ToLower(strings.TrimSpace(c.Request.Header.Get("Content-Encoding")))
 		switch {
-		case contentType != "" && !strings.Contains(contentType, "json"):
+		case contentType != "" && (parseErr != nil || (!strings.HasSuffix(mediaType, "/json") && !strings.HasSuffix(mediaType, "+json"))):
 			capture.SetInboundOmitted(diagnosticContentLength(c.Request.ContentLength), requestdiagnostic.OmittedBinaryData)
 		case c.Request.Body == nil || c.Request.Body == http.NoBody:
 			capture.SetInbound(nil)

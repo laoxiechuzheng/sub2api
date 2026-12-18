@@ -222,34 +222,41 @@ func (s *GatewayService) forwardKiroMessages(ctx context.Context, c *gin.Context
 	}
 	if isOnlyWebSearchToolInBody(body) {
 		webSearchResult, webSearchErr := s.executeKiroWebSearch(ctx, account, parsed.Group, body, mappedModel, originalModel, token, c.Request.Header)
-		switch {
-		case errors.Is(webSearchErr, errKiroWebSearchFallback):
-		case webSearchErr == nil:
-			upstreamModel := resolveKiroUpstreamModel(mappedModel)
-			c.Header("Content-Type", "application/json")
-			claudeReqID := kiropkg.NewClaudeRequestID()
-			c.Header("x-request-id", claudeReqID)
-			c.Header("request-id", claudeReqID)
-			c.Data(http.StatusOK, "application/json", webSearchResult.ResponseBody)
-			return &ForwardResult{
-				RequestID:     webSearchResult.RequestID,
-				Usage:         webSearchResult.Usage,
-				Model:         originalModel,
-				UpstreamModel: upstreamModel,
-				Stream:        false,
-				Duration:      time.Since(startTime),
-			}, nil
-		default:
+		var result *ForwardResult
+		if webSearchResult != nil {
+			result = &ForwardResult{
+				RequestID:        webSearchResult.RequestID,
+				Usage:            webSearchResult.Usage,
+				TurnUsages:       webSearchResult.TurnUsages,
+				Model:            originalModel,
+				UpstreamModel:    resolveKiroUpstreamModel(mappedModel),
+				Duration:         time.Since(startTime),
+				ClientDisconnect: ctx.Err() != nil,
+			}
+			if webSearchErr == nil {
+				c.Header("Content-Type", "application/json")
+				claudeReqID := kiropkg.NewClaudeRequestID()
+				c.Header("x-request-id", claudeReqID)
+				c.Header("request-id", claudeReqID)
+				c.Data(http.StatusOK, "application/json", webSearchResult.ResponseBody)
+				return result, nil
+			}
+		}
+		if webSearchErr != nil && (result != nil || !errors.Is(webSearchErr, errKiroWebSearchFallback)) {
 			var httpErr *kiroWebSearchHTTPError
 			if errors.As(webSearchErr, &httpErr) && httpErr.Response != nil {
-				return nil, s.handleKiroHTTPError(ctx, httpErr.Response, c, account, mappedModel, body)
+				defer func() { _ = httpErr.Response.Body.Close() }()
+				return result, s.handleKiroHTTPError(ctx, httpErr.Response, c, account, mappedModel, body)
+			}
+			if err := ctx.Err(); err != nil {
+				return result, err
 			}
 			if failoverErr := kiroFailoverFromOpenErr(c, account, webSearchErr); failoverErr != nil {
-				return nil, failoverErr
+				return result, failoverErr
 			}
 			safeErr := sanitizeUpstreamErrorMessage(webSearchErr.Error())
 			writeKiroMessagesRequestError(c)
-			return nil, fmt.Errorf("kiro upstream request failed: %s", safeErr)
+			return result, fmt.Errorf("kiro upstream request failed: %s", safeErr)
 		}
 	}
 
@@ -339,6 +346,11 @@ func (s *GatewayService) openKiroAnthropicStreamResponse(ctx context.Context, ac
 	// 让上游请求/流式读取脱离客户端请求 ctx 的取消传播，与其它 gateway 转发路径一致。
 	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, true)
 	defer releaseUpstreamCtx()
+	// Converted non-stream requests only detach an in-flight read, never the retry loop.
+	attemptCtx := upstreamCtx
+	if NonStreamDisconnectDrainFromContext(ctx) != nil {
+		attemptCtx = ctx
+	}
 
 	inputTokens := estimateKiroInputTokens(ctx, s.kiroMeteringAlgorithm(ctx), anthropicBody)
 	if isOnlyWebSearchToolInBody(anthropicBody) {
@@ -350,7 +362,7 @@ func (s *GatewayService) openKiroAnthropicStreamResponse(ctx context.Context, ac
 		headers := make(http.Header)
 		headers.Set("Content-Type", "text/event-stream")
 		go func() {
-			streamErr := s.streamKiroWebSearchAsAnthropic(upstreamCtx, account, anthropicBody, mappedModel, requestModel, token, inputTokens, headers, pw, plan)
+			streamErr := s.streamKiroWebSearchAsAnthropic(attemptCtx, account, anthropicBody, mappedModel, requestModel, token, inputTokens, headers, pw, plan)
 			if streamErr != nil {
 				logKiroStreamInterrupted(upstreamCtx, account, mappedModel, requestModel, streamErr)
 				_ = pw.CloseWithError(streamErr)
@@ -365,7 +377,7 @@ func (s *GatewayService) openKiroAnthropicStreamResponse(ctx context.Context, ac
 		}, inputTokens, nil
 	}
 
-	resp, requestCtx, err := s.executeKiroUpstreamWithParsed(upstreamCtx, account, parsed, anthropicBody, mappedModel, requestModel, token, headers)
+	resp, requestCtx, err := s.executeKiroUpstreamWithParsed(attemptCtx, account, parsed, anthropicBody, mappedModel, requestModel, token, headers)
 	if err != nil {
 		var failoverErr *UpstreamFailoverError
 		if errors.As(err, &failoverErr) {
@@ -435,6 +447,10 @@ func (s *GatewayService) executeKiroUpstream(ctx context.Context, account *Accou
 }
 
 func (s *GatewayService) executeKiroUpstreamWithParsed(ctx context.Context, account *Account, parsed *ParsedRequest, anthropicBody []byte, mappedModel, requestModel, token string, headers http.Header) (*http.Response, kiropkg.KiroRequestContext, error) {
+	return s.executeKiroUpstreamWithPolicy(ctx, account, parsed, anthropicBody, mappedModel, requestModel, token, headers, false)
+}
+
+func (s *GatewayService) executeKiroUpstreamWithPolicy(ctx context.Context, account *Account, parsed *ParsedRequest, anthropicBody []byte, mappedModel, requestModel, token string, headers http.Header, singleAttempt bool) (*http.Response, kiropkg.KiroRequestContext, error) {
 	var requestCtx kiropkg.KiroRequestContext
 	mode := kiroEndpointModeForRequest(account, parsed)
 	// KRS/Auto 模式：确保 profileArn 已解析（已有值时零开销，仅为安全兜底）
@@ -457,6 +473,12 @@ func (s *GatewayService) executeKiroUpstreamWithParsed(ctx context.Context, acco
 	proxyURL := kiroProxyURL(account)
 	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
 	maxRetries := 2
+	// A prior WebSearch turn already consumed usage. No same-endpoint
+	// resend or endpoint switch is safe, even if the response was lost.
+	if singleAttempt {
+		maxRetries = 0
+		endpoints = endpoints[:1]
+	}
 
 	for idx, endpoint := range endpoints {
 		// Q / KRS 端点现在都强制要求 profileArn：缺失时上游返回
@@ -472,7 +494,14 @@ func (s *GatewayService) executeKiroUpstreamWithParsed(ctx context.Context, acco
 		logKiroStatelessReplay(account, buildResult.Payload)
 
 		for attempt := 0; attempt <= maxRetries; attempt++ {
-			req, err := newKiroJSONRequest(ctx, endpoint.URL, payload, currentToken, accountKey, buildKiroMachineID(account), endpoint.AmzTarget, account)
+			// The ordinary first send retains the transport's own cancellation.
+			// A detached send or retry must never start on behalf of a departed client.
+			if err := ctx.Err(); err != nil && (attempt > 0 || idx > 0 || NonStreamDisconnectDrainFromContext(ctx) != nil) {
+				return nil, requestCtx, err
+			}
+			sendCtx, release := detachStreamUpstreamContext(ctx, false)
+			req, err := newKiroJSONRequest(sendCtx, endpoint.URL, payload, currentToken, accountKey, buildKiroMachineID(account), endpoint.AmzTarget, account)
+			release()
 			if err != nil {
 				return nil, requestCtx, err
 			}
@@ -565,7 +594,7 @@ func (s *GatewayService) executeKiroUpstreamWithParsed(ctx context.Context, acco
 					return resp, requestCtx, nil
 				}
 
-				if s.kiroTokenProvider != nil && (resp.StatusCode == http.StatusUnauthorized || isKiroTokenErrorBody(respBody)) && attempt < maxRetries {
+				if ctx.Err() == nil && s.kiroTokenProvider != nil && (resp.StatusCode == http.StatusUnauthorized || isKiroTokenErrorBody(respBody)) && attempt < maxRetries {
 					refreshedToken, refreshErr := s.kiroTokenProvider.ForceRefreshAccessToken(ctx, account)
 					if refreshErr == nil && strings.TrimSpace(refreshedToken) != "" {
 						currentToken = refreshedToken
@@ -614,7 +643,7 @@ func (s *GatewayService) executeKiroUpstreamWithParsed(ctx context.Context, acco
 			}
 
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				if err := s.markKiroSuccess(ctx, account.ID, stateKey); err != nil {
+				if err := s.markKiroSuccess(sendCtx, account.ID, stateKey); err != nil {
 					_ = resp.Body.Close()
 					return nil, requestCtx, err
 				}

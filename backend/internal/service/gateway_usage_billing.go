@@ -13,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/requestdiagnostic"
+	"github.com/shopspring/decimal"
 )
 
 func (s *GatewayService) getUserGroupRateMultiplier(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) float64 {
@@ -525,26 +526,34 @@ func notifyBalanceLow(ctx context.Context, p *postUsageBillingParams, deps *bill
 		return
 	}
 
-	oldBalance := resolveOldBalance(p, result)
+	oldBalance, newBalance := resolveBalanceTransition(p, result)
 	slog.Debug("notifyBalanceLow: calling CheckBalanceAfterDeduction",
 		"user_id", p.User.ID,
 		"old_balance", oldBalance,
+		"new_balance", newBalance,
 		"cost", p.Cost.ActualCost,
 		"notify_enabled", p.User.BalanceNotifyEnabled,
 		"threshold", p.User.BalanceNotifyThreshold,
 		"result_has_new_balance", result != nil && result.NewBalance != nil,
 	)
-	deps.balanceNotifyService.CheckBalanceAfterDeductionWithKey(ctx, p.User, oldBalance, p.Cost.ActualCost, p.DeductionKey)
+	deps.balanceNotifyService.checkBalanceTransitionWithKey(ctx, p.User, oldBalance, newBalance, p.DeductionKey)
 }
 
-// resolveOldBalance returns the pre-deduction balance.
-// Prefers the DB transaction result (newBalance + cost) over snapshot.
-func resolveOldBalance(p *postUsageBillingParams, result *UsageBillingApplyResult) float64 {
+// resolveBalanceTransition returns the balance before and after this deduction.
+// With the DB transaction result, the new balance is the committed value and the
+// old balance adds back the same 8-decimal quantized amount the transaction
+// deducted (UsageBillingCommand.Normalize), in decimal, so old - new equals the
+// real deduction. Re-deriving either side from the unquantized float cost can
+// put a balance that actually crossed the threshold on the wrong side of it.
+func resolveBalanceTransition(p *postUsageBillingParams, result *UsageBillingApplyResult) (oldBalance, newBalance float64) {
 	if result != nil && result.NewBalance != nil {
-		return *result.NewBalance + p.Cost.ActualCost
+		newBalance = *result.NewBalance
+		deducted := decimal.NewFromFloat(QuantizeUsageBillingAmount(p.Cost.ActualCost))
+		oldBalance, _ = decimal.NewFromFloat(newBalance).Add(deducted).Round(UsageBillingMonetaryScale).Float64()
+		return oldBalance, newBalance
 	}
 	// Legacy fallback: snapshot balance from request context
-	return p.User.Balance
+	return p.User.Balance, p.User.Balance - p.Cost.ActualCost
 }
 
 // notifyAccountQuota sends account quota threshold notification after increment.
@@ -595,15 +604,19 @@ func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Cont
 	if ctx == nil {
 		return context.Background(), func() {}
 	}
-	if !stream {
+	// The downstream budget also governs conversions that force stream=true upstream.
+	if !stream && NonStreamDisconnectDrainFromContext(ctx) == nil {
 		return ctx, func() {}
 	}
-	return pkghttputil.DetachUpstreamContext(ctx), func() {}
+	return detachUpstreamContext(ctx)
 }
 
 func detachUpstreamContext(ctx context.Context, drainTimeout ...time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		return context.Background(), func() {}
+	}
+	if drain := NonStreamDisconnectDrainFromContext(ctx); drain != nil && len(drainTimeout) == 0 {
+		return pkghttputil.DetachUpstreamContext(ctx, drain.Timeout), func() {}
 	}
 	return pkghttputil.DetachUpstreamContext(ctx, drainTimeout...), func() {}
 }
@@ -858,6 +871,11 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			result.Usage.InputTokens, account.ID)
 		result.Usage.CacheReadInputTokens += result.Usage.InputTokens
 		result.Usage.InputTokens = 0
+		for i := range result.TurnUsages {
+			turn := &result.TurnUsages[i]
+			turn.CacheReadInputTokens += turn.InputTokens
+			turn.InputTokens = 0
+		}
 	}
 
 	// Cache TTL Override: 确保计费时 token 分类与账号设置一致。
@@ -865,6 +883,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	cacheTTLOverridden := false
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
 		applyCacheTTLOverride(&result.Usage, overrideTarget)
+		for i := range result.TurnUsages {
+			applyCacheTTLOverride(&result.TurnUsages[i], overrideTarget)
+		}
 		cacheTTLOverridden = (result.Usage.CacheCreation5mTokens + result.Usage.CacheCreation1hTokens) > 0
 	}
 
@@ -922,11 +943,11 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）。纯存储费不是一次模型请求，
 	// 账号统计成本回落 total_cost（官方存储价）。
 	if apiKey.GroupID != nil && !isCacheStorageOnlyResult(result) {
-		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
+		applyAccountStatsCostWithTurns(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
 			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
-			result.Usage.billingUsageTokens(),
+			result.Usage.billingUsageTokens(), result.TurnUsages,
 			cost.TotalCost-cacheStorageCost, pricingAt,
 			accountStatsLongContextPricingEnabled(nil), result.upstreamPriceFactor(),
 		)
@@ -1543,6 +1564,17 @@ func (usage ClaudeUsage) billingUsageTokens() UsageTokens {
 	return tokens
 }
 
+func maxClaudeTurnTokens(turns []ClaudeUsage) UsageTokens {
+	var best UsageTokens
+	for i, turn := range turns {
+		tokens := turn.billingUsageTokens()
+		if i == 0 || tokens.contextSize() > best.contextSize() {
+			best = tokens
+		}
+	}
+	return best
+}
+
 // calculateTokenCost 计算 Token 计费：路径选择（分组/渠道定价 → 内置定价）
 // 统一交给 BillingService.CalculateTokenCostForRequest，与模型广场的阶梯表查询同源。
 func (s *GatewayService) calculateTokenCost(
@@ -1554,41 +1586,54 @@ func (s *GatewayService) calculateTokenCost(
 	pricingAt time.Time,
 	opts ...*recordUsageOpts,
 ) *CostBreakdown {
-	tokens := result.Usage.billingUsageTokens()
-
-	// qwen3-coder-next 没有目录价，查价失败后会掉进 Opus 保守兜底。
-	// 分组或渠道已经给这个名字定价时不插入，沿用下面的正常路径。
-	if isKiroQwenCoderNextBillingModel(billingModel, firstRecordUsageOpts(opts)) &&
-		s.resolveChannelPricing(ctx, billingModel, apiKey) == nil {
-		if fallback := s.calculateKiroQwenCoderNextTokenCost(tokens, multiplier); fallback != nil {
-			logger.LegacyPrintf("service.gateway", "Using Kiro credit-scaled fallback pricing for model=%s", billingModel)
-			return fallback
-		}
-	}
-
 	var resolved *ResolvedPricing
 	if s.resolver != nil && apiKey.Group != nil {
 		gid := apiKey.Group.ID
 		resolved = s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, Group: apiKey.Group})
 	}
+	req := TokenCostRequest{
+		Ctx: ctx, Model: billingModel, Group: apiKey.Group, RateMultiplier: multiplier,
+		PricingAt: pricingAt, ServiceTier: optionalStringValue(result.ServiceTier),
+		ReasoningEffort: optionalStringValue(result.ReasoningEffort), Resolver: s.resolver, Resolved: resolved,
+	}
+	opt := firstRecordUsageOpts(opts)
+	if len(result.TurnUsages) <= 1 {
+		req.Tokens = result.Usage.billingUsageTokens()
+		return s.priceGatewayTokens(req, result, opt)
+	}
 
-	cost, err := s.billingService.CalculateTokenCostForRequest(TokenCostRequest{
-		Ctx:             ctx,
-		Model:           billingModel,
-		Group:           apiKey.Group,
-		Tokens:          tokens,
-		RateMultiplier:  multiplier,
-		PricingAt:       pricingAt,
-		ServiceTier:     optionalStringValue(result.ServiceTier),
-		ReasoningEffort: optionalStringValue(result.ReasoningEffort),
-		Resolver:        s.resolver,
-		Resolved:        resolved,
-	})
+	// A per-request rule charges once, using the largest individual context
+	// for interval selection, just like the Responses multi-turn bridge.
+	if resolved != nil && resolved.Mode != "" && resolved.Mode != BillingModeToken {
+		req.Tokens = maxClaudeTurnTokens(result.TurnUsages)
+		return s.priceGatewayTokens(req, result, opt)
+	}
+
+	combined := &CostBreakdown{BillingMode: string(BillingModeToken)}
+	for _, turn := range result.TurnUsages {
+		req.Tokens = turn.billingUsageTokens()
+		combined.addTurnCost(s.priceGatewayTokens(req, result, opt))
+	}
+	return combined
+}
+
+func (s *GatewayService) priceGatewayTokens(req TokenCostRequest, result *ForwardResult, opt *recordUsageOpts) *CostBreakdown {
+	// qwen3-coder-next has no catalog price. An explicit group or channel rate
+	// still takes priority over the Kiro credit-scaled fallback.
+	if isKiroQwenCoderNextBillingModel(req.Model, opt) &&
+		(req.Resolved == nil || (req.Resolved.Source != PricingSourceGroup && req.Resolved.Source != PricingSourceChannel)) {
+		if fallback := s.calculateKiroQwenCoderNextTokenCost(req.Tokens, req.RateMultiplier); fallback != nil {
+			logger.LegacyPrintf("service.gateway", "Using Kiro credit-scaled fallback pricing for model=%s", req.Model)
+			return fallback
+		}
+	}
+
+	cost, err := s.billingService.CalculateTokenCostForRequest(req)
 	if err != nil {
 		logger.LegacyPrintf("service.gateway", "Calculate cost failed: %v", err)
-		if shouldUseKiroConservativeBillingFallback(result, billingModel, firstRecordUsageOpts(opts)) {
-			if fallback := s.calculateKiroConservativeTokenCost(tokens, multiplier); fallback != nil {
-				logger.LegacyPrintf("service.gateway", "Using conservative Kiro fallback pricing for model=%s", billingModel)
+		if shouldUseKiroConservativeBillingFallback(result, req.Model, opt) {
+			if fallback := s.calculateKiroConservativeTokenCost(req.Tokens, req.RateMultiplier); fallback != nil {
+				logger.LegacyPrintf("service.gateway", "Using conservative Kiro fallback pricing for model=%s", req.Model)
 				return fallback
 			}
 		}
