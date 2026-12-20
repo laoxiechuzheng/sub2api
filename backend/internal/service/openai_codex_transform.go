@@ -75,6 +75,7 @@ var codexVersionModelPrefixes = []struct {
 	{prefix: "gpt-6.2-sol", target: "gpt-6.2-sol"},
 	{prefix: "gpt-6.2-astra", target: "gpt-6.2-astra"},
 	{prefix: "gpt-6.1-sol", target: "gpt-6.1-sol"},
+	{prefix: "gpt-6-astra", target: "gpt-6-astra"},
 	{prefix: "gpt-6-sol", target: "gpt-6-sol"},
 	{prefix: "gpt-6-luna", target: "gpt-6-luna"},
 	{prefix: "gpt-5.6-sol", target: "gpt-5.6-sol"},
@@ -698,7 +699,7 @@ func codexModelLookupKey(modelID string) string {
 
 func isKnownCodexModelSuffix(suffix string) bool {
 	switch suffix {
-	case "none", "minimal", "low", "medium", "high", "xhigh":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 		return true
 	}
 	return isCodexDateSuffix(suffix)
@@ -2082,4 +2083,20 @@ func normalizeCodexTools(reqBody map[string]any) bool {
 	}
 
 	return modified
+}
+
+func codexModelEffort(model string) (string, string) {
+	id := strings.ToLower(lastOpenAIModelSegment(model))
+	if !strings.HasPrefix(id, "gpt-") || openai.IsCodexMaxModelName(id) {
+		return model, ""
+	}
+	i := strings.LastIndexByte(id, '-')
+	if i < 0 || !isOpenAIGPT6EffortSuffix(id[i+1:]) {
+		return model, ""
+	}
+	base := normalizeCodexModel(id)
+	if base == id {
+		return model, ""
+	}
+	return base, id[i+1:]
 }

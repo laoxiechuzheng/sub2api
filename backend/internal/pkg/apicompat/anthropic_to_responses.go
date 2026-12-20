@@ -3,6 +3,7 @@ package apicompat
 import (
 	"encoding/json"
 	"fmt"
+
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -82,9 +83,6 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 
 	// An explicit thinking disable takes precedence over output_config.effort.
 	effort := anthropicReasoningEffort(req)
-	if (openai.GPT63ModelID(req.Model) != "" || openai.GPT62ModelID(req.Model) != "" || openai.IsGPT61SolModelSpelling(req.Model) || openai.IsGPT61TerraModelSpelling(req.Model)) && req.OutputConfig != nil && req.OutputConfig.Effort == "max" && effort != "none" {
-		effort = "max"
-	}
 	out.Reasoning = &ResponsesReasoning{
 		Effort: effort,
 	}
@@ -487,16 +485,10 @@ func anthropicReasoningEffort(req *AnthropicRequest) string {
 	if req.OutputConfig != nil && req.OutputConfig.Effort != "" {
 		effort = req.OutputConfig.Effort
 	}
-	return mapAnthropicEffortToResponses(effort)
-}
-
-// mapAnthropicEffortToResponses maps shared effort levels directly and maps
-// Anthropic's max to OpenAI's xhigh.
-func mapAnthropicEffortToResponses(effort string) string {
-	if effort == "max" {
+	if effort == "max" && openai.UsesLegacyXHighCap(req.Model) {
 		return "xhigh"
 	}
-	return effort // low→low, medium→medium, high→high, unknown→passthrough
+	return effort
 }
 
 // convertAnthropicToolsToResponses maps Anthropic tool definitions to

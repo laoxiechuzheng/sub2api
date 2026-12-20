@@ -133,6 +133,10 @@ func (s *GatewayService) forwardBedrock(
 		return s.handleBedrockUpstreamErrors(ctx, resp, c, account, bedrockSchedulingModelKey(ctx, account, reqModel))
 	}
 
+	// Keep the handler fallback in sync when InvokeModel strips output_config.
+	reasoningEffort := nativeAnthropicWireEffort(bedrockBody)
+	parsed.OutputEffort = optionalStringValue(reasoningEffort)
+
 	// Bedrock 分支绕过通用 Forward 成功路径，这里保持上游接受回调语义一致。
 	if parsed.OnUpstreamAccepted != nil {
 		parsed.OnUpstreamAccepted()
@@ -147,6 +151,7 @@ func (s *GatewayService) forwardBedrock(
 		if err != nil {
 			// 流中断时保留已观测到的 usage 与错误一起返回，handler 照常提交 usage 记录。
 			if partial := partialStreamUsageResult(c, resp, streamResult, reqModel, mappedModel, startTime, err); partial != nil {
+				partial.ReasoningEffort = reasoningEffort
 				return partial, err
 			}
 			return nil, err
@@ -169,6 +174,7 @@ func (s *GatewayService) forwardBedrock(
 		UpstreamHeaders:  resp.Header,
 		Usage:            *usage,
 		Model:            reqModel,
+		ReasoningEffort:  reasoningEffort,
 		UpstreamModel:    mappedModel,
 		Stream:           reqStream,
 		Duration:         time.Since(startTime),

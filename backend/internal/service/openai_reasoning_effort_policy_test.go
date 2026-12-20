@@ -608,3 +608,8 @@ func TestReasoningEffortMappingDeniedError(t *testing.T) {
 	require.False(t, IsReasoningEffortPolicyDenied(nil))
 	require.False(t, IsReasoningEffortPolicyDenied(context.Canceled))
 }
+
+func TestReasoningNoneMappingPlatformError(t *testing.T) {
+	_, err := NormalizeReasoningEffortMappings(PlatformGemini, []ReasoningEffortMapping{{From: "none", To: "low"}})
+	require.ErrorContains(t, err, "anthropic")
+}

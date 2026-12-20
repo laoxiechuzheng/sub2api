@@ -21,6 +21,7 @@ const (
 )
 
 type geminiOpenAIForwardOptions struct {
+	requestedEffort    *string
 	protocol           geminiOpenAIProtocol
 	responseFormat     json.RawMessage
 	includeUsage       bool
@@ -42,6 +43,7 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 
+	requestedEffort := geminiRequestedEffort(ctx, body)
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
@@ -102,6 +104,7 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 
 	return s.forwardClaudeBodyAsOpenAI(ctx, c, account, claudeBody, originalModel, clientStream, startTime, geminiOpenAIForwardOptions{
 		protocol:           geminiOpenAIProtocolResponses,
+		requestedEffort:    requestedEffort,
 		responseFormat:     responseFormat,
 		clientToolMapping:  clientToolMapping,
 		storeResponseState: shouldStore,

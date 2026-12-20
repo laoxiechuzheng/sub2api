@@ -1,10 +1,14 @@
 package service
 
 import (
+	"fmt"
+	"net/http"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func newAntigravityAccountWithMapping(mapping map[string]string) *Account {
@@ -28,6 +32,9 @@ func TestGeminiThinkingLevelFromBody(t *testing.T) {
 		body string
 		want string
 	}{
+		{"snake budget", `{"generation_config":{"thinking_config":{"thinking_budget":4096}}}`, "medium"},
+		{"snake level wins", `{"generation_config":{"thinking_config":{"thinking_level":"minimal","thinking_budget":10240}}}`, "minimal"},
+		{"mixed disabled", `{"generationConfig":{"thinking_config":{"thinkingLevel":"disabled"}}}`, "minimal"},
 		{"empty body", ``, "high"},
 		{"no thinkingConfig", `{"contents":[]}`, "high"},
 		{"budget -1 dynamic", `{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}`, "high"},
@@ -282,4 +289,143 @@ func TestTrimGeminiThinkingTierSuffix(t *testing.T) {
 	}
 	require.True(t, geminiModelNameCarriesThinkingTier(" gemini-4-neon-xhigh "))
 	require.False(t, geminiModelNameCarriesThinkingTier("gemini-4-carbon"))
+}
+
+func TestGeminiThinkingVariantNativeEffort(t *testing.T) {
+	account := newAntigravityAccountWithMapping(map[string]string{
+		"gemini-4-neon-low":    "gemini-4-neon-low",
+		"gemini-4-neon-high":   "gemini-4-neon-high",
+		"gemini-4-neon-xhigh":  "gemini-4-neon-xhigh",
+		"gemini-4-carbon-high": "gemini-4-carbon-high",
+	})
+	for _, tc := range []struct{ level, want string }{{"minimal", "low"}, {"xhigh", "xhigh"}, {"max", "xhigh"}, {"high", "high"}} {
+		body := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":"` + tc.level + `"}}}`)
+		require.Equal(t, tc.level, geminiThinkingLevelFromBody(body))
+		variant, ok := resolveGeminiThinkingVariant(account, "gemini-4-neon", body)
+		require.True(t, ok)
+		require.Equal(t, "gemini-4-neon-"+tc.want, variant)
+		variant, ok = resolveGeminiThinkingVariant(account, "gemini-4-carbon", body)
+		require.True(t, ok)
+		require.Equal(t, "gemini-4-carbon-high", variant)
+	}
+}
+
+func TestAntigravityNativeSnakeEffort(t *testing.T) {
+	for _, model := range []string{"gemini-4-neon", "gemini-4-helium"} {
+		mapping := map[string]any{model: model}
+		for _, tier := range []string{"low", "medium", "high", "xhigh"} {
+			mapping[model+"-"+tier] = model + "-" + tier
+		}
+		if model == "gemini-4-helium" {
+			mapping[model+"-minimal"] = model + "-minimal"
+		}
+		for _, level := range []string{"minimal", "medium", "xhigh", "max"} {
+			t.Run(model+"/"+level, func(t *testing.T) {
+				want := level
+				if level == "max" {
+					want = "xhigh"
+				}
+				if level == "minimal" && model == "gemini-4-neon" {
+					want = "low"
+				}
+				account := newAntigravityCompatAccount(AccountTypeOAuth)
+				account.Credentials["model_mapping"] = mapping
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+				svc := newAntigravityCompatService(config.GatewayConfig{}, upstream)
+				body := []byte(fmt.Sprintf(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generation_config":{"thinking_config":{"thinking_level":%q,"include_thoughts":true}}}`, level))
+				c, _ := newAntigravityCompatContext(http.MethodPost, "/v1beta/models/"+model+":streamGenerateContent", body)
+				result, err := svc.ForwardGemini(c.Request.Context(), c, account, model, "streamGenerateContent", true, body, false)
+				require.NoError(t, err)
+				require.Len(t, upstream.requestBodies, 1)
+				wire := gjson.ParseBytes(upstream.requestBodies[0])
+				require.Equal(t, model+"-"+want, wire.Get("model").String())
+				require.Equal(t, wire.Get("model").String(), result.UpstreamModel)
+				require.False(t, wire.Get("request.generation_config.thinking_config.thinking_level").Exists())
+				require.False(t, wire.Get("request.generationConfig.thinkingConfig.thinkingLevel").Exists())
+				require.True(t, wire.Get("request.generation_config.thinking_config.include_thoughts").Bool())
+				require.Equal(t, want, optionalStringValue(result.ReasoningEffort))
+				require.Equal(t, level, optionalStringValue(result.RequestedReasoningEffort))
+			})
+		}
+	}
+}
+
+func TestAntigravityCompatWireEffort(t *testing.T) {
+	for _, route := range []struct{ path, template string }{
+		{"/v1/messages", `{"model":%q,"messages":[{"role":"user","content":"hello"}],"output_config":{"effort":%q}}`},
+		{"/v1/chat/completions", `{"model":%q,"messages":[{"role":"user","content":"hello"}],"reasoning_effort":%q}`},
+		{"/v1/responses", `{"model":%q,"input":"hello","reasoning":{"effort":%q}}`},
+	} {
+		for _, tc := range []struct {
+			model, raw, target, want string
+			budget                   int64
+		}{
+			{"gemini-4-neon", "max", "gemini-4-neon-xhigh", "xhigh", 0},
+			{"gemini-4-neon", "max", "gemini-4-neon-max", "max", 0},
+			{"gemini-4-helium", "minimal", "gemini-4-helium-minimal", "minimal", 0},
+			{"gemini-4-carbon", "max", "gemini-4-carbon", "high", 0},
+			{"gemini-4-neon", "medium", "gemini-4-neon", "medium", 0},
+			{"claude-opus-4-6", "xhigh", "claude-opus-4-6", "max", 32768},
+			{"claude-opus-5", "medium", "claude-opus-5", "medium", 8192},
+		} {
+			t.Run(route.path+"/"+tc.target+"/"+tc.raw, func(t *testing.T) {
+				account := newAntigravityCompatAccount(AccountTypeOAuth)
+				account.Credentials["model_mapping"] = map[string]any{tc.model: tc.model, tc.target: tc.target}
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+				svc := newAntigravityCompatService(config.GatewayConfig{}, upstream)
+				body := []byte(fmt.Sprintf(route.template, tc.model, tc.raw))
+				c, _ := newAntigravityCompatContext(http.MethodPost, route.path, body)
+				var result *ForwardResult
+				var err error
+				switch route.path {
+				case "/v1/messages":
+					result, err = svc.Forward(c.Request.Context(), c, account, body, false)
+				case "/v1/chat/completions":
+					result, err = svc.ForwardAsChatCompletions(c.Request.Context(), c, account, body, nil)
+				case "/v1/responses":
+					result, err = svc.ForwardAsResponses(c.Request.Context(), c, account, body, nil)
+				}
+				require.NoError(t, err)
+				require.Len(t, upstream.requestBodies, 1)
+				wire := gjson.ParseBytes(upstream.requestBodies[0])
+				require.Equal(t, tc.target, wire.Get("model").String())
+				cfg := wire.Get("request.generationConfig.thinkingConfig")
+				require.Equal(t, tc.budget, cfg.Get("thinkingBudget").Int())
+				if tc.model == tc.target && tc.budget == 0 {
+					require.Equal(t, tc.want, cfg.Get("thinkingLevel").String())
+				} else {
+					require.False(t, cfg.Get("thinkingLevel").Exists())
+				}
+				require.Equal(t, tc.want, optionalStringValue(result.ReasoningEffort))
+				require.Equal(t, tc.raw, optionalStringValue(result.RequestedReasoningEffort))
+			})
+		}
+	}
+}
+
+func TestR1AntigravityActiveUpdate(t *testing.T) {
+	account := newAntigravityCompatAccount(AccountTypeOAuth)
+	account.Credentials["model_mapping"] = map[string]any{"gemini-4-neon": "gemini-4-neon", "gemini-4-neon-medium": "gemini-4-neon-medium", "gemini-4-neon-high": "gemini-4-neon-high"}
+	upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+	svc := newAntigravityCompatService(config.GatewayConfig{}, upstream)
+	body := []byte(`{"model":"gemini-4-neon","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"medium"}}]}`)
+	c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+	r, err := svc.ForwardAsResponses(c.Request.Context(), c, account, body, nil)
+	require.NoError(t, err)
+	require.Len(t, upstream.requestBodies, 1)
+	require.Equal(t, "gemini-4-neon-medium", gjson.GetBytes(upstream.requestBodies[0], "model").String())
+	require.Equal(t, "medium", optionalStringValue(r.RequestedReasoningEffort))
+	require.Equal(t, "medium", optionalStringValue(r.ReasoningEffort))
+}
+
+func TestR2GeminiAliasVariant(t *testing.T) {
+	for _, alias := range []string{"x-high", "x_high", "extrahigh"} {
+		t.Run(alias, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":%q}}}`, alias))
+			require.Equal(t, "xhigh", geminiThinkingLevelFromBody(body))
+			require.Equal(t, "xhigh", optionalStringValue(extractGeminiReasoningEffortFromBody(normalizeNativeGeminiLevel(body, "gemini-4-neon"))))
+			req := &antigravity.ClaudeRequest{OutputConfig: &antigravity.ClaudeOutputConfig{Effort: alias}}
+			require.Equal(t, "xhigh", geminiThinkingLevelFromClaudeRequest(req))
+		})
+	}
 }

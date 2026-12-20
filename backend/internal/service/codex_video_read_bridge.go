@@ -991,7 +991,10 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	upstreamModel string,
 	isCodexCLI bool,
 ) ([]byte, string, *string, *string, error) {
-	working := turnBody
+	working, err := injectCodexSuffixEffort(turnBody, account, originalModel)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
 	if upstreamModel != "" && strings.TrimSpace(gjson.GetBytes(working, "model").String()) != upstreamModel {
 		patched, err := sjson.SetBytes(working, "model", upstreamModel)
 		if err != nil {
@@ -1010,7 +1013,10 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	if err != nil {
 		return nil, "", nil, nil, err
 	}
-	working = filteredNone
+	working, err = normalizeOpenAIWireEffort(filteredNone, account, upstreamModel)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
 
 	normalizedReasoningMode, changedReasoningMode, err := normalizeOpenAIResponsesReasoningMode(working, upstreamModel)
 	if err != nil {
@@ -1025,11 +1031,6 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 		return nil, "", nil, nil, fmt.Errorf("decode video turn payload: %w", err)
 	}
 
-	if reasoning, ok := decoded["reasoning"].(map[string]any); ok {
-		if effort, _ := reasoning["effort"].(string); strings.TrimSpace(effort) == "minimal" {
-			reasoning["effort"] = "none"
-		}
-	}
 	textFormatType := strings.TrimSpace(gjson.GetBytes(working, "text.format.type").String())
 	respFormatType := strings.TrimSpace(gjson.GetBytes(working, "response_format.type").String())
 	if textFormatType == "json_schema" || respFormatType == "json_schema" {

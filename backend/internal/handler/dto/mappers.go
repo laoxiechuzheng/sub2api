@@ -873,8 +873,15 @@ func adminUpstreamReasoningEffort(l *service.UsageLog) *string {
 		return nil
 	}
 	requested := userFacingReasoningEffort(l)
-	if requested != nil && service.NormalizeMaxReasoningEffort(*requested) == service.NormalizeMaxReasoningEffort(forwarded) {
-		return nil
+	if requested != nil {
+		from, to := service.NormalizeMaxReasoningEffort(*requested), service.NormalizeMaxReasoningEffort(forwarded)
+		if from != "" && to != "" {
+			if from == to {
+				return nil
+			}
+		} else if strings.EqualFold(strings.TrimSpace(*requested), forwarded) {
+			return nil
+		}
 	}
 	return &forwarded
 }

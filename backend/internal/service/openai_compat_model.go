@@ -79,6 +79,9 @@ func applyOpenAICompatModelNormalization(req *apicompat.AnthropicRequest) {
 		return
 	}
 
+	if derivedEffort == "none" && req.Thinking == nil {
+		req.Thinking = &apicompat.AnthropicThinking{Type: "disabled"}
+	}
 	claudeEffort := openAIReasoningEffortToClaudeOutputEffort(derivedEffort)
 	if claudeEffort == "" {
 		return
@@ -118,10 +121,13 @@ func splitOpenAICompatReasoningModel(model string) (normalizedModel string, reas
 		return trimmed, "", false
 	}
 
+	// This is a model ID, not a client effort suffix.
+	if openai.IsCodexMaxModelName(modelID) {
+		return trimmed, "", false
+	}
 	last := strings.NewReplacer("-", "", "_", "", " ", "").Replace(parts[len(parts)-1])
 	switch last {
-	case "none", "minimal":
-	case "low", "medium", "high":
+	case "none", "minimal", "low", "medium", "high", "max":
 		reasoningEffort = last
 	case "xhigh", "extrahigh":
 		reasoningEffort = "xhigh"
@@ -134,10 +140,8 @@ func splitOpenAICompatReasoningModel(model string) (normalizedModel string, reas
 
 func openAIReasoningEffortToClaudeOutputEffort(effort string) string {
 	switch strings.TrimSpace(effort) {
-	case "low", "medium", "high":
+	case "minimal", "low", "medium", "high", "xhigh", "max":
 		return effort
-	case "xhigh":
-		return "max"
 	default:
 		return ""
 	}

@@ -1053,9 +1053,36 @@ func TestPrepareBedrockSonnet55PreservesEffort(t *testing.T) {
 	assert.Contains(t, gjson.GetBytes(result, "messages.0.content.1.text").String(), `"type":"object"`, "schema should still be included in the final user message")
 	assert.False(t, gjson.GetBytes(result, "model").Exists())
 
-	oldModel, err := PrepareBedrockRequestBodyWithTokens(input, "us.anthropic.claude-sonnet-4-6", nil, false)
+	sonnet46, err := PrepareBedrockRequestBodyWithTokens(input, "us.anthropic.claude-sonnet-4-6", nil, false)
 	require.NoError(t, err)
-	assert.False(t, gjson.GetBytes(oldModel, "output_config").Exists())
+	assert.JSONEq(t, `{"effort":"medium"}`, gjson.GetBytes(sonnet46, "output_config").Raw)
+	for _, model := range []string{"us.anthropic.claude-sonnet-4-5-20250929-v1:0", "us.anthropic.claude-opus-4-5-20251101-v1:0"} {
+		oldModel, err := PrepareBedrockRequestBodyWithTokens(input, model, nil, false)
+		require.NoError(t, err)
+		assert.False(t, gjson.GetBytes(oldModel, "output_config").Exists(), model)
+	}
+}
+
+func TestPrepareBedrockGAOutputEffort(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{
+		{"us.anthropic.claude-opus-4-6-v1", "max"},
+		{"global.anthropic.claude-sonnet-4-6", "max"},
+		{"anthropic.claude-mythos-preview", "max"},
+		{"us.anthropic.claude-opus-4-7-v1", "xhigh"},
+		{"anthropic.claude-opus-4-8", "xhigh"},
+		{"us.anthropic.claude-opus-5-5", "xhigh"},
+		{"global.anthropic.claude-sonnet-5", "xhigh"},
+		{"anthropic.claude-haiku-5-5", "xhigh"},
+		{"anthropic.claude-fable-5-2", "xhigh"},
+		{"anthropic.claude-mythos-5-2", "xhigh"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			input := []byte(`{"messages":[],"output_config":{"effort":"xhigh","extra":"remove"}}`)
+			result, err := PrepareBedrockRequestBodyWithTokens(input, tc.model, nil, false)
+			require.NoError(t, err)
+			require.JSONEq(t, `{"effort":"`+tc.want+`"}`, gjson.GetBytes(result, "output_config").Raw)
+		})
+	}
 }
 
 func TestSanitizeBedrockCCFields(t *testing.T) {

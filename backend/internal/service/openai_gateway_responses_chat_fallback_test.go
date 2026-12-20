@@ -118,7 +118,7 @@ func TestForwardResponses_ChatFallbackRecordsSerializedReasoningEffort(t *testin
 					}
 					body := []byte(fmt.Sprintf(`{"model":%q,"stream":%t,"reasoning":{"effort":%q},"input":[%s]}`, model, stream, tc.pinned, input))
 					sent, recorded := forward(t, model, stream, body)
-					require.Equal(t, tc.pinned, sent.String())
+					require.Equal(t, firstNonEmpty(tc.update, tc.pinned), sent.String())
 					require.NotNil(t, recorded)
 					require.Equal(t, sent.String(), *recorded)
 				})
@@ -129,8 +129,9 @@ func TestForwardResponses_ChatFallbackRecordsSerializedReasoningEffort(t *testin
 	t.Run("update without a pinned effort", func(t *testing.T) {
 		body := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"hello"},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`)
 		sent, recorded := forward(t, "gpt-6.3-astra", false, body)
-		require.False(t, sent.Exists())
-		require.Nil(t, recorded)
+		require.Equal(t, "max", sent.String())
+		require.NotNil(t, recorded)
+		require.Equal(t, "max", *recorded)
 	})
 
 	t.Run("preserve provider thinking default", func(t *testing.T) {

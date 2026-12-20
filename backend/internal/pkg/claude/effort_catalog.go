@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -42,6 +43,51 @@ func EffortLevelsForModel(model string) []string {
 	return nil
 }
 
+// ClampEffortForModel resolves explicit effort against the target catalog.
+// Callers handle disabled thinking and protocol-specific validation separately.
+func ClampEffortForModel(model, effort string) (string, bool) {
+	levels := EffortLevelsForModel(model)
+	if len(levels) == 0 {
+		return "", false
+	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	switch effort {
+	case "extrahigh", "x-high":
+		effort = "xhigh"
+	case "ultra":
+		effort = "max"
+	}
+	if slices.Contains(levels, effort) {
+		return effort, true
+	}
+	switch effort {
+	case "minimal":
+		return levels[0], true
+	case "xhigh", "max":
+		return levels[len(levels)-1], true
+	}
+	return "", false
+}
+
+// ClampEffortWithCeiling applies a previously evaluated policy limit without
+// evaluating its (possibly non-idempotent) mappings again.
+func ClampEffortWithCeiling(model, effort, ceiling string) (string, bool) {
+	resolved, ok := ClampEffortForModel(model, effort)
+	if !ok || ceiling == "" {
+		return resolved, ok
+	}
+	capRank := slices.Index(effortLowMediumHighXHighMax, ceiling)
+	if capRank >= 0 && slices.Index(effortLowMediumHighXHighMax, resolved) > capRank {
+		levels := EffortLevelsForModel(model)
+		for i := len(levels) - 1; i >= 0; i-- {
+			if slices.Index(effortLowMediumHighXHighMax, levels[i]) <= capRank {
+				return levels[i], true
+			}
+		}
+	}
+	return resolved, true
+}
+
 // IsOpus55 identifies the fixed Opus 5.5 ID after provider/local suffix normalization.
 func IsOpus55(model string) bool {
 	return normalizeEffortModelID(model) == "claude-opus-5-5"
@@ -78,23 +124,12 @@ func normalizeEffortModelID(model string) string {
 	}
 	id = strings.TrimPrefix(id, "anthropic.")
 	id = strings.TrimSuffix(id, "-thinking")
-	// OpenRouter uses dotted minor versions for some models. Normalize them
-	// before effort, thinking, and billing family lookups.
-	if id == "claude-opus-5.5" {
-		id = "claude-opus-5-5"
-	}
-	if id == "claude-sonnet-5.5" {
-		id = "claude-sonnet-5-5"
-	}
-	if id == "claude-haiku-5.5" {
-		id = "claude-haiku-5-5"
-	}
 	if mapped, ok := ModelIDReverseOverrides[id]; ok {
 		id = mapped
 	}
 	if len(id) >= 9 {
 		suffix := id[len(id)-9:]
-		if suffix[0] == '-' {
+		if suffix[0] == '-' || suffix[0] == '@' {
 			digits := true
 			for _, r := range suffix[1:] {
 				if !unicode.IsDigit(r) {
@@ -105,6 +140,20 @@ func normalizeEffortModelID(model string) string {
 			if digits {
 				id = id[:len(id)-9]
 			}
+		}
+	}
+	// Restrict dotted aliases to published versions. In particular, a 5.5
+	// preview must not inherit the fixed 5.5 validation contract.
+	switch id {
+	case "claude-opus-5.5", "claude-sonnet-5.5", "claude-haiku-5.5", "claude-fable-5.2", "claude-mythos-5.2":
+		return strings.Replace(id, ".", "-", 1)
+	}
+	if strings.Contains(id, "-4.") {
+		base, _, _ := strings.Cut(id, "-4.")
+		version, _, _ := strings.Cut(strings.TrimPrefix(id, base+"-4."), "-")
+		switch base + "-4." + version {
+		case "claude-opus-4.5", "claude-opus-4.6", "claude-opus-4.7", "claude-opus-4.8", "claude-sonnet-4.6":
+			return strings.Replace(id, "-4.", "-4-", 1)
 		}
 	}
 	return id

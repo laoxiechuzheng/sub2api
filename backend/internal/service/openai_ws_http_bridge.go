@@ -238,13 +238,46 @@ func skipOpenAIWSJSONValue(payload []byte, i int) int {
 	return len(payload)
 }
 
+// Preserve passthrough model names except recognized Codex effort suffixes.
+func wsEffortModel(account *Account, model string) string {
+	if account != nil && account.Platform == PlatformOpenAI && account.UsesOpenAICodexProtocol() {
+		if base, effort := codexModelEffort(model); effort != "" {
+			return base
+		}
+	}
+	return model
+}
+
+func normalizeWSWireEffort(account *Account, payload []byte, model string) ([]byte, error) {
+	if account == nil || account.Platform != PlatformOpenAI {
+		return payload, nil
+	}
+	if err := validateGPT61RawEffort(payload, model); err != nil {
+		return payload, err
+	}
+	return normalizeOpenAIWireEffort(payload, account, model)
+}
+
 func prepareOpenAIWSHTTPBridgeBody(account *Account, payload []byte) ([]byte, error) {
+	original := gjson.GetBytes(payload, "model").String()
+	model := wsEffortModel(account, original)
+	payload, err := injectCodexSuffixEffort(payload, account, original)
+	if err != nil {
+		return nil, err
+	}
+	payload, err = normalizeWSWireEffort(account, payload, model)
+	if err != nil {
+		return nil, err
+	}
 	var body map[string]any
 	if err := decodeOpenAIJSONUseNumber(payload, &body); err != nil {
 		return nil, err
 	}
 	if body == nil {
 		return nil, errors.New("response.create payload must be a JSON object")
+	}
+	if model != original {
+		body["model"] = model
 	}
 	delete(body, "type")
 	delete(body, "generate")

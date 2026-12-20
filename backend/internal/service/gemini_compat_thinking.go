@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -27,7 +29,7 @@ const (
 )
 
 // geminiThinkingParamForModel 按上游模型名判断思考参数形态：2.5 系列用 thinkingBudget，
-// 3 及以上用 thinkingLevel。2.5 之前的版本、无法解析版本号的名字、图像/语音/向量类模型
+// 3 及以上和无版本号的 Helium 用 thinkingLevel。2.5 之前的版本、无法解析版本号的名字、图像/语音/向量类模型
 // 不写思考参数。
 func geminiThinkingParamForModel(model string) geminiThinkingParam {
 	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
@@ -41,6 +43,9 @@ func geminiThinkingParamForModel(model string) geminiThinkingParam {
 		}
 	}
 	version, _, _ := strings.Cut(rest, "-")
+	if version == "helium" {
+		return geminiThinkingParamLevel
+	}
 	majorText, minorText, _ := strings.Cut(version, ".")
 	major, err := strconv.Atoi(majorText)
 	if err != nil {
@@ -65,19 +70,18 @@ func geminiThinkingParamForModel(model string) geminiThinkingParam {
 // geminiModelNameCarriesThinkingTier 判断模型名是否以档位后缀结尾（如 -low/-high），
 // 这类名字由上游按名字选档，不再叠加思考档位参数。
 func geminiModelNameCarriesThinkingTier(model string) bool {
-	_, ok := trimGeminiThinkingTierSuffix(strings.TrimSpace(model))
-	return ok
+	return gemini.ModelNameCarriesThinkingTier(model)
 }
 
 // claudeThinkingIntent 是 Anthropic 请求体里与思考相关的意图。
 type claudeThinkingIntent struct {
 	thinkingType string // enabled / adaptive / disabled / 空
-	tier         string // minimal / low / medium / high / 空
+	tier         string // minimal / low / medium / high / xhigh / max / 空
 	budgetTokens int    // thinking.type=enabled 时的 budget_tokens
 }
 
 // parseClaudeThinkingIntent 读取 Anthropic 请求的思考参数。thinking.type=disabled 优先于
-// output_config.effort；effort 归一到 minimal/low/medium/high，未识别的取值视为未指定。
+// output_config.effort；保留原始档位直到确定上游模型，未识别的取值视为未指定。
 func parseClaudeThinkingIntent(claudeBody []byte) claudeThinkingIntent {
 	intent := claudeThinkingIntent{
 		thinkingType: strings.ToLower(strings.TrimSpace(gjson.GetBytes(claudeBody, "thinking.type").String())),
@@ -86,15 +90,10 @@ func parseClaudeThinkingIntent(claudeBody []byte) claudeThinkingIntent {
 		intent.tier = "minimal"
 		return intent
 	}
-	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(claudeBody, "output_config.effort").String())) {
-	case "none", "minimal":
+	raw := strings.TrimSpace(gjson.GetBytes(claudeBody, "output_config.effort").Str)
+	intent.tier = canonicalRequestedEffort(raw)
+	if intent.tier == "none" || strings.EqualFold(raw, "disabled") {
 		intent.tier = "minimal"
-	case "low":
-		intent.tier = "low"
-	case "medium":
-		intent.tier = "medium"
-	case "high", "xhigh", "max":
-		intent.tier = "high"
 	}
 	if intent.thinkingType == "enabled" {
 		intent.budgetTokens = int(gjson.GetBytes(claudeBody, "thinking.budget_tokens").Int())
@@ -113,29 +112,8 @@ func claudeRequestEnablesThinking(claudeBody []byte) bool {
 }
 
 // geminiThinkingLevelFor 把思考意图映射为 thinkingLevel；返回空串表示交给模型默认档位。
-// minimal 只发给 flash 系列，其余模型用 low；medium 只发给 flash 系列、Gemini 3.1 Pro
-// 与 Gemini 4 Carbon，其余模型用 high。未指定档位时保留上游默认值。
 func geminiThinkingLevelFor(model string, intent claudeThinkingIntent) string {
-	tier := intent.tier
-	if tier == "" && intent.budgetTokens > 0 {
-		switch {
-		case intent.budgetTokens <= 1024:
-			tier = "low"
-		case intent.budgetTokens <= 8192:
-			tier = "medium"
-		default:
-			tier = "high"
-		}
-	}
-	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
-	isFlash := strings.Contains(name, "flash")
-	if tier == "minimal" && !isFlash {
-		tier = "low"
-	}
-	if tier == "medium" && !isFlash && !strings.HasPrefix(name, "gemini-3.1-pro") && name != "gemini-4-carbon" {
-		tier = "high"
-	}
-	return tier
+	return antigravity.GeminiThinkingLevel(model, intent.tier, intent.budgetTokens)
 }
 
 // geminiThinkingBudgetFor 把思考意图映射为 Gemini 2.5 的 thinkingBudget；ok=false 表示交给
@@ -161,7 +139,7 @@ func geminiThinkingBudgetFor(model string, intent claudeThinkingIntent) (budget 
 		budget = 1024
 	case "medium":
 		budget = 8192
-	case "high":
+	case "high", "xhigh", "max":
 		budget = maxBudget
 	default:
 		if intent.budgetTokens <= 0 {

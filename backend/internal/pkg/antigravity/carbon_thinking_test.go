@@ -66,3 +66,37 @@ func TestCarbonTransformUsesMappedModelForThinking(t *testing.T) {
 	require.NotContains(t, string(data), `thinkingBudget`)
 	require.NotContains(t, string(data), `stopSequences`)
 }
+
+func TestGeminiBareModelEffort(t *testing.T) {
+	for _, tc := range []struct{ model, raw, want string }{
+		{"gemini-4-neon", "medium", "medium"}, {"gemini-4-hydrogen", "max", "xhigh"},
+		{"gemini-helium", "minimal", "minimal"}, {"gemini-4-helium", "xhigh", "xhigh"},
+		{"gemini-4-argon", "max", "high"}, {"gemini-3-pro", "medium", "high"},
+		{"gemini-3.8-flash", "minimal", "minimal"}, {"gemini-4-flash", "minimal", "low"},
+		{"gemini-4-neon-flash-preview", "minimal", "low"},
+	} {
+		cfg := buildGenerationConfig(&ClaudeRequest{Model: tc.model, OutputConfig: &ClaudeOutputConfig{Effort: tc.raw}})
+		require.NotNil(t, cfg.ThinkingConfig, tc.model)
+		require.Equal(t, tc.want, cfg.ThinkingConfig.ThinkingLevel, tc.model)
+		require.Zero(t, cfg.ThinkingConfig.ThinkingBudget)
+	}
+}
+
+func TestClaudeAdaptiveExplicitEffortBudget(t *testing.T) {
+	for _, tc := range []struct {
+		model, raw string
+		budget     int
+	}{
+		{"claude-opus-5-5", "low", 1024}, {"claude-opus-5", "medium", 8192},
+		{"claude-opus-5", "high", 24576}, {"claude-sonnet-4-6", "high", 10240},
+		{"claude-opus-4-7", "xhigh", 24576}, {"claude-opus-4-6", "xhigh", 32768},
+		{"claude-opus-4-5", "max", 10240}, {"claude-opus-5", "max", 32768},
+	} {
+		for _, thinking := range []*ThinkingConfig{nil, {Type: "adaptive"}} {
+			cfg := buildGenerationConfig(&ClaudeRequest{Model: tc.model, MaxTokens: 256, Thinking: thinking, OutputConfig: &ClaudeOutputConfig{Effort: tc.raw}})
+			require.NotNil(t, cfg.ThinkingConfig)
+			require.Equal(t, tc.budget, cfg.ThinkingConfig.ThinkingBudget, tc.model)
+			require.Greater(t, cfg.MaxOutputTokens, tc.budget)
+		}
+	}
+}

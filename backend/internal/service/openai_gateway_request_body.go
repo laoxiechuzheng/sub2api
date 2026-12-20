@@ -67,6 +67,100 @@ func buildOpenAIResponsesURLForPlatform(platform string, base string) string {
 	return buildOpenAIResponsesURL(base)
 }
 
+// A third-party API key endpoint can expose the same name with a different scale.
+func openAIResponsesReplacesMinimalWithNone(account *Account, upstreamModel string) bool {
+	if account != nil && account.UsesOpenAICodexProtocol() {
+		return true
+	}
+	if account != nil {
+		if baseURL := strings.TrimSpace(account.GetCredential("base_url")); baseURL != "" && !isOfficialOpenAIModelsBaseURL(baseURL) {
+			return false
+		}
+	}
+	id := canonicalizeOpenAIModelAliasSpelling(upstreamModel)
+	version, ok := strings.CutPrefix(id, "gpt-")
+	if !ok {
+		return false
+	}
+	family, _, _ := strings.Cut(version, "-")
+	switch family {
+	case "5.1", "5.2", "5.3", "5.4", "5.5", "5.6":
+		return true
+	}
+	return false
+}
+
+// Apply after validation and account filtering. Only the active configuration
+// update belongs to this turn; leave previous turns intact.
+func normalizeOpenAIWireEffort(body []byte, account *Account, model string) ([]byte, error) {
+	if !bytes.Contains(body, []byte("reasoning")) && !JSONMayEscapePlainASCII(body) {
+		return body, nil
+	}
+	minimalToNone := openAIResponsesReplacesMinimalWithNone(account, model)
+	legacy := openai.UsesLegacyXHighCap(model)
+	official := account == nil || account.UsesOpenAICodexProtocol() || isOfficialOpenAICodexAccount(account)
+	normalizeAliases := official && isOfficialOpenAICodexCatalogModel(model)
+	if !minimalToNone && !legacy && !normalizeAliases {
+		return body, nil
+	}
+	paths := []string{"reasoning.effort", "reasoning_effort"}
+	if index, _ := latestResponsesInputEffort(body, recognizedResponsesEffort(model)); index >= 0 {
+		paths = append(paths, fmt.Sprintf("input.%d.reasoning.effort", index))
+	}
+	for _, path := range paths {
+		raw := gjson.GetBytes(body, path).Str
+		value := strings.ToLower(strings.TrimSpace(raw))
+		target := raw
+		if normalizeAliases {
+			// Keep the strict GPT-6.x none/minimal validation vocabulary intact.
+			if canonical := openai.CanonicalEffort(value); canonical == "xhigh" || canonical == "max" {
+				value = canonical
+				target = canonical
+			}
+		}
+		switch {
+		case minimalToNone && value == "minimal":
+			target = "none"
+		case legacy && (value == "max" || value == "ultra"):
+			target = "xhigh"
+		}
+		if target == raw {
+			continue
+		}
+		updated, err := sjson.SetBytes(body, path, target)
+		if err != nil {
+			return nil, fmt.Errorf("normalize %s: %w", path, err)
+		}
+		body = updated
+	}
+	return body, nil
+}
+
+// Only infer when Codex strips a known suffix. A current turn update or
+// explicit field has priority, including a value already set by group policy.
+func injectCodexSuffixEffort(body []byte, account *Account, model string) ([]byte, error) {
+	if account == nil || account.Platform != PlatformOpenAI || !account.UsesOpenAICodexProtocol() {
+		return body, nil
+	}
+	_, effort := codexModelEffort(model)
+	if effort == "" || hasExplicitOpenAIEffort(body, model) {
+		return body, nil
+	}
+	return sjson.SetBytes(body, "reasoning.effort", effort)
+}
+
+func hasExplicitOpenAIEffort(body []byte, model string) bool {
+	if _, latest := latestResponsesInputEffort(body, recognizedResponsesEffort(model)); latest != "" {
+		return true
+	}
+	for _, key := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
+		if strings.TrimSpace(gjson.GetBytes(body, key).Str) != "" {
+			return true
+		}
+	}
+	return gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject()
+}
+
 func shouldPreserveOpenAIResponsesNoneReasoningEffort(account *Account) bool {
 	if account == nil {
 		return false
@@ -1175,7 +1269,7 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel 
 }
 
 func deriveOpenAIReasoningEffortFromModel(model string) string {
-	if strings.TrimSpace(model) == "" {
+	if strings.TrimSpace(model) == "" || openai.IsCodexMaxModelName(model) {
 		return ""
 	}
 
@@ -1811,11 +1905,11 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 }
 
 func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
-	if openai.GPT63ModelID(model) == "" {
-		return body, nil
-	}
 	if err := validateGPT61RawEffort(body, model); err != nil {
 		return body, err
+	}
+	if openai.GPT63ModelID(model) == "" {
+		return body, nil
 	}
 	normalized, _, err := normalizeGPT6ResponsesSampling(body, model)
 	return normalized, err
@@ -2241,9 +2335,11 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	_, reasoningEffort := latestResponsesInputEffort(body, recognizedResponsesEffort(model))
 	if reasoningEffort == "" {
 		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
-	}
-	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+		if reasoningEffort == "" || bytes.Contains(body, []byte("reasoning_effort")) || JSONMayEscapePlainASCII(body) {
+			if flat := strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String()); flat != "" && (reasoningEffort == "" || prefersFlatChatEffort(parseRawJSONView(body))) {
+				reasoningEffort = flat
+			}
+		}
 	}
 	if reasoningEffort != "" {
 		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, model)
@@ -2266,7 +2362,7 @@ const responsesConfigurationUpdate = "configuration_update"
 // update cannot hide a recognized effort. Requested usage keeps the raw choice.
 func recognizedResponsesEffort(model string) func(string) bool {
 	return func(effort string) bool {
-		return normalizeReasoningEffortMappingSource(effort) != "" || isGPT63PersistentEffort(model, effort)
+		return canonicalRequestedEffort(effort) != "" || isGPT63PersistentEffort(model, effort)
 	}
 }
 
@@ -2294,11 +2390,30 @@ func latestResponsesInputEffort(body []byte, accept func(string) bool) (int, str
 	return lastIdx, latest
 }
 
+// A trailing unknown update must not hide an earlier recognized one. If none
+// is recognized, preserve the explicit unknown rather than inferring a suffix.
+func requestedUpdateEffort(body []byte) string {
+	_, raw := latestResponsesInputEffort(body, nil)
+	if raw != "" && canonicalRequestedEffort(raw) == "" {
+		if _, valid := latestResponsesInputEffort(body, recognizedResponsesEffort(gjson.GetBytes(body, "model").String())); valid != "" {
+			return valid
+		}
+	}
+	return raw
+}
+
+// Chat prioritizes reasoning_effort. Responses and WS preserve their
+// nested precedence even when submitted to the Chat compatibility URL.
+func prefersFlatChatEffort(root gjson.Result) bool {
+	return root.Get("messages").Exists() || (!root.Get("input").Exists() && !root.Get("type").Exists())
+}
+
 func explicitRequestedReasoningEffortFromBody(body []byte) string {
-	if _, latest := latestResponsesInputEffort(body, nil); latest != "" {
+	if latest := requestedUpdateEffort(body); latest != "" {
 		return latest
 	}
-	if !bytes.Contains(body, []byte("reasoning")) && !bytes.Contains(body, []byte("output_config")) && !JSONMayEscapePlainASCII(body) {
+	hasThinking := bytes.Contains(body, []byte("thinkingConfig")) || bytes.Contains(body, []byte("thinking_config")) || JSONMayEscapePlainASCII(body)
+	if !hasThinking && !bytes.Contains(body, []byte("reasoning")) && !bytes.Contains(body, []byte("output_config")) {
 		return ""
 	}
 	root := parseRawJSONView(body)
@@ -2320,7 +2435,7 @@ func explicitRequestedReasoningEffortFromBody(body []byte) string {
 				if effort := value.Get("effort"); effort.Exists() {
 					seenReasoning = true
 					reasoningEffort = strings.TrimSpace(effort.String())
-					if reasoningEffort != "" {
+					if reasoningEffort != "" && !bytes.Contains(body, []byte("reasoning_effort")) && !JSONMayEscapePlainASCII(body) {
 						return false
 					}
 				}
@@ -2340,14 +2455,18 @@ func explicitRequestedReasoningEffortFromBody(body []byte) string {
 		}
 		return !seenReasoning || !seenReasoningTop || !seenOutputConfig
 	})
+	if reasoningEffortTop != "" && (reasoningEffort == "" || prefersFlatChatEffort(root)) {
+		return strings.Clone(reasoningEffortTop)
+	}
 	if reasoningEffort != "" {
 		return strings.Clone(reasoningEffort)
 	}
-	if reasoningEffortTop != "" {
-		return strings.Clone(reasoningEffortTop)
-	}
 	if outputConfigEffort != "" {
 		return strings.Clone(outputConfigEffort)
+	}
+	if hasThinking {
+		_, level, _ := geminiThinkingFields(body)
+		return strings.Clone(strings.TrimSpace(level.Str))
 	}
 	return ""
 }
@@ -2355,7 +2474,7 @@ func explicitRequestedReasoningEffortFromBody(body []byte) string {
 // CanonicalRequestedReasoningEffortWithFields 与 CanonicalRequestedReasoningEffort 语义一致，
 // 直接消费入口单次扫描已提取的顶层 effort 字段与模型名，避免对大请求体重复扫描。
 func CanonicalRequestedReasoningEffortWithFields(body []byte, reasoningEffort, reasoningEffortTop, outputConfigEffort string, modelCandidates ...string) *string {
-	_, raw := latestResponsesInputEffort(body, nil)
+	raw := requestedUpdateEffort(body)
 	if raw == "" {
 		raw = strings.TrimSpace(reasoningEffort)
 	}
@@ -2366,7 +2485,7 @@ func CanonicalRequestedReasoningEffortWithFields(body []byte, reasoningEffort, r
 		raw = strings.TrimSpace(outputConfigEffort)
 	}
 	if raw != "" {
-		return optionalTrimmedStringPtr(normalizeReasoningEffortMappingSource(raw))
+		return optionalTrimmedStringPtr(canonicalRequestedEffort(raw))
 	}
 	for _, model := range modelCandidates {
 		if value := canonicalReasoningEffortFromModelSuffix(model); value != "" {
@@ -2382,7 +2501,7 @@ func CanonicalRequestedReasoningEffortWithFields(body []byte, reasoningEffort, r
 // later persist "xhigh".
 func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *string {
 	if raw := explicitRequestedReasoningEffortFromBody(body); raw != "" {
-		return optionalTrimmedStringPtr(normalizeReasoningEffortMappingSource(raw))
+		return optionalTrimmedStringPtr(canonicalRequestedEffort(raw))
 	}
 	for _, model := range modelCandidates {
 		if value := canonicalReasoningEffortFromModelSuffix(model); value != "" {
@@ -2398,7 +2517,7 @@ func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *
 }
 
 func canonicalReasoningEffortFromModelSuffix(model string) string {
-	if strings.TrimSpace(model) == "" {
+	if strings.TrimSpace(model) == "" || openai.IsCodexMaxModelName(model) {
 		return ""
 	}
 	modelID := strings.TrimSpace(model)
@@ -2417,7 +2536,7 @@ func canonicalReasoningEffortFromModelSuffix(model string) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return NormalizeMaxReasoningEffort(parts[len(parts)-1])
+	return normalizeReasoningEffortMappingSource(parts[len(parts)-1])
 }
 
 func extractOpenAIServiceTier(reqBody map[string]any) *string {
@@ -3342,9 +3461,15 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	}
 	if latest := latestResponsesInputEffortFromMap(reqBody, nil); latest != "" {
 		raw = latest
+		if canonicalRequestedEffort(raw) == "" {
+			model, _ := reqBody["model"].(string)
+			if valid := latestResponsesInputEffortFromMap(reqBody, recognizedResponsesEffort(model)); valid != "" {
+				raw = valid
+			}
+		}
 	}
 	if raw != "" {
-		return optionalTrimmedStringPtr(normalizeReasoningEffortMappingSource(raw))
+		return optionalTrimmedStringPtr(canonicalRequestedEffort(raw))
 	}
 	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
 }
@@ -3367,32 +3492,10 @@ func latestResponsesInputEffortFromMap(reqBody map[string]any, accept func(strin
 
 func normalizeOpenAIReasoningEffortForModel(raw, model string) string {
 	effort := normalizeReasoningEffortMappingSource(raw)
-	if effort == "max" && usesLegacyOpenAIMaxEffort(model) {
+	if effort == "max" && openai.UsesLegacyXHighCap(model) {
 		return "xhigh"
 	}
 	return effort
-}
-
-// 新模型默认保留 max。只匹配明确的旧型号及其已知后缀，避免把相似名称误判为旧模型。
-func usesLegacyOpenAIMaxEffort(model string) bool {
-	id := strings.TrimSuffix(canonicalizeOpenAIModelAliasSpelling(model), "-openai-compact")
-	if i := strings.LastIndexByte(id, '-'); i >= 0 && isOpenAIGPT6EffortSuffix(id[i+1:]) {
-		id = id[:i]
-	}
-	if n := len(id); n > 11 && id[n-11] == '-' && isCodexDateSuffix(id[n-10:]) {
-		id = id[:n-11]
-	}
-	switch id {
-	case "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-codex", "codex-mini-latest",
-		"gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-mini",
-		"gpt-5.2", "gpt-5.2-codex", "gpt-5.2-pro",
-		"gpt-5.3", "gpt-5.3-codex", "gpt-5.3-codex-spark",
-		"gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro", "gpt-5.4-chat-latest",
-		"gpt-5.5", "gpt-5.5-pro":
-		return true
-	default:
-		return false
-	}
 }
 
 // validateGPT61CompatRequest validates the converted request after model
@@ -3415,6 +3518,14 @@ func validateGPT61RawEffort(body []byte, model string) error {
 		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
 			return err
 		}
+	}
+	if _, latest := latestResponsesInputEffort(body, recognizedResponsesEffort(model)); latest != "" {
+		if err := openai.ValidateGPT61ReasoningEffort(model, latest); err != nil {
+			return err
+		}
+	}
+	if hasExplicitOpenAIEffort(body, model) {
+		return nil
 	}
 	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(gjson.GetBytes(body, "model").String())
 	for _, effort := range []string{"none", "minimal"} {

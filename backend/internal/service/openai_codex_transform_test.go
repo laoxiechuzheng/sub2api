@@ -2273,3 +2273,10 @@ func TestFilterCodexInput_PreservesReasoningInMixedInput(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexReasoningMaxSuffix(t *testing.T) {
+	require.True(t, isKnownCodexModelSuffix("max"))
+	for _, model := range []string{"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"} {
+		require.Equal(t, model, normalizeCodexModel(model+"-max"))
+	}
+}

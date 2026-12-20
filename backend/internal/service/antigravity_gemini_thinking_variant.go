@@ -1,7 +1,7 @@
 package service
 
 import (
-	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
@@ -15,10 +15,10 @@ import (
 //
 // 这里在账号 model_mapping 没有为裸名配置显式条目、但配置了它的后缀变体时，
 // 按 thinkingConfig 自动挑一个变体：
-//   - thinkingLevel: "low" / "medium" / "high" → 同名后缀
+//   - thinkingLevel: 优先同名后缀，仅缺档时按 variantFallbackOrder 降级
 //   - thinkingBudget: -1（动态）→ high；0 → low；1..1024 → low；1025..8192 → medium；>8192 → high
 //   - 未携带 thinkingConfig → high（与 Gemini 3 系列默认开启动态思考一致）
-// 选中的后缀在映射表里不存在时按 high → medium → low → tiered 的顺序降级到存在的变体。
+// 选中的后缀在映射表里不存在时按请求档位分别降级到存在的变体。
 // 显式映射（裸名本身在 model_mapping 里）始终优先，行为与现在完全一致。
 
 // geminiThinkingTierSuffixes 是 Gemini 模型 ID 上表示思考档位的全部后缀（统一小写）。
@@ -32,15 +32,6 @@ const (
 	geminiThinkingBudgetLowMax    = 1024
 	geminiThinkingBudgetMediumMax = 8192
 )
-
-type geminiThinkingConfigProbe struct {
-	GenerationConfig struct {
-		ThinkingConfig *struct {
-			ThinkingBudget *json.Number `json:"thinkingBudget"`
-			ThinkingLevel  string       `json:"thinkingLevel"`
-		} `json:"thinkingConfig"`
-	} `json:"generationConfig"`
-}
 
 // hasGeminiThinkingVariantSuffix 判断模型名是否已经带了思考深度后缀。
 // 已带后缀（包括 -xhigh）的模型名不再参与裸名变体解析，直接走常规映射。
@@ -61,29 +52,14 @@ func trimGeminiThinkingTierSuffix(model string) (string, bool) {
 	return model, false
 }
 
-// geminiThinkingLevelFromBody 从 Gemini 原生请求体推导期望的思考档位（low/medium/high）。
+// geminiThinkingLevelFromBody 从 Gemini 原生请求体推导期望的思考档位。
 // 解析失败或未携带 thinkingConfig 时返回 "high"。
 func geminiThinkingLevelFromBody(body []byte) string {
-	if len(body) == 0 {
-		return "high"
+	_, level, rawBudget := geminiThinkingFields(body)
+	if tier := geminiVariantTier(level.String()); tier != "" {
+		return tier
 	}
-	var probe geminiThinkingConfigProbe
-	if err := json.Unmarshal(body, &probe); err != nil || probe.GenerationConfig.ThinkingConfig == nil {
-		return "high"
-	}
-	tc := probe.GenerationConfig.ThinkingConfig
-	switch strings.ToLower(strings.TrimSpace(tc.ThinkingLevel)) {
-	case "low":
-		return "low"
-	case "medium":
-		return "medium"
-	case "high":
-		return "high"
-	}
-	if tc.ThinkingBudget == nil {
-		return "high"
-	}
-	budget, err := tc.ThinkingBudget.Float64()
+	budget, err := strconv.ParseFloat(rawBudget.String(), 64)
 	if err != nil {
 		return "high"
 	}
@@ -99,23 +75,41 @@ func geminiThinkingLevelFromBody(body []byte) string {
 	}
 }
 
-// geminiThinkingLevelFromClaudeRequest reads the native or converted Messages
-// request before Gemini variant selection. OpenAI xhigh can arrive here as max.
+func geminiVariantTier(value string) string {
+	tier := canonicalRequestedEffort(value)
+	if tier == "none" || strings.EqualFold(strings.TrimSpace(value), "disabled") {
+		return "minimal"
+	}
+	return tier
+}
+
 func geminiThinkingLevelFromClaudeRequest(req *antigravity.ClaudeRequest) string {
 	if req.Thinking != nil && strings.EqualFold(strings.TrimSpace(req.Thinking.Type), "disabled") {
-		return "low"
+		return "minimal"
 	}
 	if req.OutputConfig != nil {
-		switch effort := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)); effort {
-		case "none", "minimal":
-			return "low"
-		case "low", "medium", "high", "xhigh":
-			return effort
-		case "max":
-			return "xhigh"
+		if tier := geminiVariantTier(req.OutputConfig.Effort); tier != "" {
+			return tier
 		}
 	}
 	return geminiThinkingLevelFromClaudeThinking(req.Thinking)
+}
+
+func variantFallbackOrder(preferred string) []string {
+	switch preferred {
+	case "max":
+		return []string{"max", "xhigh", "high", "medium", "low", "tiered"}
+	case "xhigh":
+		return []string{"xhigh", "high", "medium", "low", "tiered"}
+	case "medium":
+		return []string{"medium", "high", "low", "tiered"}
+	case "low":
+		return []string{"low", "minimal", "medium", "high", "tiered"}
+	case "minimal":
+		return []string{"minimal", "low", "medium", "high", "tiered"}
+	default:
+		return []string{"high", "medium", "low", "tiered"}
+	}
 }
 
 // geminiThinkingLevelFromClaudeThinking 用 Claude Messages 协议的 thinking 配置推导档位，
@@ -174,16 +168,7 @@ func resolveGeminiThinkingVariantForLevel(account *Account, requestedModel strin
 		return "", false
 	}
 
-	if preferred == "" {
-		preferred = "high"
-	}
-	order := []string{preferred}
-	for _, level := range []string{"high", "medium", "low", "tiered"} {
-		if level != preferred {
-			order = append(order, level)
-		}
-	}
-	for _, level := range order {
+	for _, level := range variantFallbackOrder(preferred) {
 		candidate := model + "-" + level
 		var (
 			variantMapped  string

@@ -39,16 +39,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
+	var resolvedModel string
 	if account.IsOpenAI() {
 		requested := gjson.GetBytes(body, "model").String()
 		compact := isOpenAIResponsesCompactPath(c) && !shouldForwardOpenAIResponsesViaRawChatCompletions(account)
-		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
+		resolvedModel = resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
 		if compact {
 			if fallback := s.resolveOpenAICompactFallbackModel(account, requested); fallback != "" {
-				model = fallback
+				resolvedModel = fallback
 			}
 		}
-		normalized, err := normalizeGPT63ResponsesRequest(body, model)
+		withEffort, err := injectCodexSuffixEffort(body, account, requested)
+		if err != nil {
+			return nil, err
+		}
+		normalized, err := normalizeGPT63ResponsesRequest(withEffort, resolvedModel)
 		if err != nil {
 			MarkOpsRequestScopedError(c, "invalid_request_error")
 			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
@@ -65,7 +70,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if filterErr != nil {
 		return nil, filterErr
 	}
-	body = filteredBody
+	// A native Anthropic bridge translates explicit none into disabled thinking.
+	if len(filteredBody) == len(body) || s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, upstreamRoutingModel(account, body, "")) != APIProtocolAnthropic {
+		body = filteredBody
+	}
+	if resolvedModel != "" {
+		normalized, err := normalizeOpenAIWireEffort(body, account, resolvedModel)
+		if err != nil {
+			return nil, err
+		}
+		body = normalized
+	}
 	clearGrokResponsesClientToolMapping(c)
 	clearOpenAIResponsesClientToolMapping(c)
 	clearOpenAIResponsesNamespaceNames(c)
@@ -498,10 +513,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		} else {
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Upstream model resolved: %s -> %s (account: %s, type: %s, isCodexCLI: %v)", billingModel, upstreamModel, account.Name, account.Type, isCodexCLI)
 		}
-	}
-	if requestView.ReasoningEffort == "minimal" {
-		markPatchSet("reasoning.effort", "none")
-		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
 	}
 	if cacheableDefault {
 		decoded, decodeErr := ensureReqBody()
@@ -1140,7 +1151,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, wsErr
 	}
 
-	reasoningEffort := extractOpenAIReasoningEffortFromView(requestView, upstreamModel, billingModel, originalModel)
+	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
 	reasoningEffortValue := ""

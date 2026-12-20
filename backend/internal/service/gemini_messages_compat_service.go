@@ -1082,7 +1082,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		Stream:                        req.Stream,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
-		ReasoningEffort:               extractGeminiReasoningEffortFromBody(geminiReq),
+		ReasoningEffort:               forwardedGeminiEffort(mappedModel, geminiReq),
+		RequestedReasoningEffort:      geminiRequestedEffort(ctx, originalClaudeBody),
 		ClientDisconnect:              clientDisconnect,
 		ImageEndpoint:                 imageCount > 0,
 		ImageCount:                    imageCount,
@@ -1141,6 +1142,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	body = ensureGeminiFunctionCallThoughtSignatures(body)
 
 	mappedModel := geminiGenerationModel(account, originalModel)
+	requestedEffort := geminiRequestedEffort(ctx, body)
+	body = normalizeNativeGeminiLevel(body, mappedModel)
 	if action != "countTokens" && geminiImageGenerationDenied(c, body, originalModel, mappedModel) {
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, ImageGenerationPermissionMessage())
 	}
@@ -1627,7 +1630,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 		Stream:                        stream,
-		ReasoningEffort:               extractGeminiReasoningEffortFromBody(body),
+		ReasoningEffort:               forwardedGeminiEffort(mappedModel, body),
+		RequestedReasoningEffort:      requestedEffort,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,

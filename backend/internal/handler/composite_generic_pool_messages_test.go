@@ -146,7 +146,7 @@ type platformScopedSchedulerCache struct {
 func (f *platformScopedSchedulerCache) GetSnapshot(_ context.Context, bucket service.SchedulerBucket) ([]*service.Account, bool, error) {
 	out := make([]*service.Account, 0, len(f.accounts))
 	for _, account := range f.accounts {
-		if account != nil && account.Platform == bucket.Platform {
+		if account != nil && (account.Platform == bucket.Platform || (bucket.Mode == service.SchedulerModeMixed && account.Platform == service.PlatformAntigravity && account.IsMixedSchedulingEnabled())) {
 			out = append(out, account)
 		}
 	}

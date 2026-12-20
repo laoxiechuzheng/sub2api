@@ -105,15 +105,14 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 	}
 
 	return s.forwardAntigravityCompat(ctx, c, account, antigravityCompatRequest{
-		protocol:        antigravityCompatChatCompletions,
-		originalBody:    body,
-		parsed:          parsed,
-		claudeBody:      claudeBody,
-		originalModel:   request.Model,
-		clientStream:    request.Stream,
-		includeUsage:    request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
-		startTime:       time.Now(),
-		reasoningEffort: extractCCReasoningEffortFromBody(body),
+		protocol:      antigravityCompatChatCompletions,
+		originalBody:  body,
+		parsed:        parsed,
+		claudeBody:    claudeBody,
+		originalModel: request.Model,
+		clientStream:  request.Stream,
+		includeUsage:  request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
+		startTime:     time.Now(),
 	})
 }
 
@@ -148,14 +147,13 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 	}
 
 	return s.forwardAntigravityCompat(ctx, c, account, antigravityCompatRequest{
-		protocol:        antigravityCompatResponses,
-		originalBody:    body,
-		parsed:          parsed,
-		claudeBody:      claudeBody,
-		originalModel:   request.Model,
-		clientStream:    request.Stream,
-		startTime:       time.Now(),
-		reasoningEffort: ExtractResponsesReasoningEffortFromBody(body),
+		protocol:      antigravityCompatResponses,
+		originalBody:  body,
+		parsed:        parsed,
+		claudeBody:    claudeBody,
+		originalModel: request.Model,
+		clientStream:  request.Stream,
+		startTime:     time.Now(),
 	})
 }
 
@@ -315,7 +313,7 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request")
 	}
 
-	request.reasoningEffort = ApplyThinkingEnabledFallback(request.reasoningEffort, request.originalBody, mappedModel)
+	request.reasoningEffort = antigravityForwardedEffort(geminiBody, mappedModel, &claudeRequest)
 	return &antigravityCompatUpstreamCall{
 		request:      request,
 		billingModel: mappedModel,
@@ -324,6 +322,24 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 		accessToken:  accessToken,
 		geminiBody:   geminiBody,
 	}, nil
+}
+
+// Use the wire model: web search can redirect a Claude request to Gemini.
+func antigravityForwardedEffort(body []byte, mapped string, req *antigravity.ClaudeRequest) *string {
+	model := antigravityWireModel(body, mapped)
+	if strings.HasPrefix(strings.ToLower(model), "gemini-") {
+		return forwardedGeminiEffort(model, []byte(gjson.GetBytes(body, "request").Raw))
+	}
+	if req.Thinking != nil && req.Thinking.Type == "disabled" {
+		none := "none"
+		return &none
+	}
+	if req.OutputConfig != nil && gjson.GetBytes(body, "request.generationConfig.thinkingConfig.thinkingBudget").Int() > 0 {
+		if effort := antigravity.ClaudeThinkingEffort(model, req.OutputConfig.Effort); effort != "" {
+			return &effort
+		}
+	}
+	return nil
 }
 
 func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
@@ -560,6 +576,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 		Duration:                      time.Since(call.request.startTime),
 		FirstTokenMs:                  streamResult.firstTokenMs,
 		ReasoningEffort:               call.request.reasoningEffort,
+		RequestedReasoningEffort:      geminiRequestedEffort(ctx, call.request.originalBody),
 		ClientDisconnect:              streamResult.clientDisconnect,
 	}, nil
 }

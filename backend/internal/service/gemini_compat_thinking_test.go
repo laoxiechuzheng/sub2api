@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -51,8 +52,8 @@ func TestApplyGeminiCompatThinkingConfig(t *testing.T) {
 		{name: "carbon cannot disable thinking", model: "gemini-4-carbon", claudeBody: `{"thinking":{"type":"disabled"}}`, wantLevel: "low"},
 		{name: "carbon preserves upstream default", model: "gemini-4-carbon", claudeBody: `{}`, wantNoConfig: true},
 		{name: "gemini 4 uses level", model: "gemini-4-argon", claudeBody: `{"output_config":{"effort":"low"}}`, wantLevel: "low"},
-		{name: "medium outside verified models becomes high", model: "gemini-4-argon", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "high"},
-		{name: "medium budget outside verified models becomes high", model: "gemini-4-argon", claudeBody: `{"thinking":{"type":"enabled","budget_tokens":4096}}`, wantLevel: "high"},
+		{name: "medium on argon stays medium", model: "gemini-4-argon", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "medium"},
+		{name: "medium budget on argon stays medium", model: "gemini-4-argon", claudeBody: `{"thinking":{"type":"enabled","budget_tokens":4096}}`, wantLevel: "medium"},
 		{name: "medium on unverified pro becomes high", model: "gemini-3.5-pro", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "high"},
 		{name: "medium on flash lite", model: "gemini-3.1-flash-lite", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "medium"},
 		{name: "tier suffix model keeps name tier", model: "gemini-4-argon-high", claudeBody: `{"output_config":{"effort":"low"}}`, includeThoughts: true, wantThoughts: true},
@@ -370,4 +371,128 @@ func TestGeminiMessagesForward_SignatureRetryKeepsClientThinkingParams(t *testin
 		require.True(t, cfg.Get("includeThoughts").Bool(), "request %d: %s", i, cfg.Raw)
 	}
 	require.Equal(t, "low", optionalStringValue(result.ReasoningEffort))
+}
+
+func TestGeminiEffortMatrix(t *testing.T) {
+	efforts := strings.Fields("none disabled minimal low medium high xhigh max")
+	for _, row := range []struct{ model, levels string }{
+		{"gemini-helium", "minimal minimal minimal low medium high xhigh xhigh"},
+		{"gemini-4-helium", "minimal minimal minimal low medium high xhigh xhigh"},
+		{"gemini-4-hydrogen", "low low low low medium high xhigh xhigh"},
+		{"gemini-4-neon", "low low low low medium high xhigh xhigh"},
+		{"gemini-4-carbon", "low low low low medium high high high"},
+		{"gemini-4-argon", "low low low low medium high high high"},
+		{"gemini-4-flash", "low low low low medium high high high"},
+		{"gemini-4-neon-flash-preview", "low low low low medium high xhigh xhigh"},
+		{"gemini-5-pro", "low low low low medium high high high"},
+		{"gemini-3.8-flash", "minimal minimal minimal low medium high high high"},
+		{"gemini-3.1-pro", "low low low low medium high high high"},
+		{"gemini-3-pro", "low low low low high high high high"},
+		{"gemini-3.5-pro", "low low low low high high high high"},
+		{"gemini-2.5-pro", "128 128 128 1024 8192 32768 32768 32768"},
+	} {
+		for _, model := range []string{row.model, "MODELS/" + strings.ToUpper(row.model) + "-PREVIEW"} {
+			t.Run(model, func(t *testing.T) {
+				for i, want := range strings.Fields(row.levels) {
+					body := fmt.Sprintf(`{"output_config":{"effort":"%s"}}`, efforts[i])
+					if efforts[i] == "disabled" {
+						body = `{"thinking":{"type":"disabled"},"output_config":{"effort":"max"}}`
+					}
+					out := applyGeminiCompatThinkingConfig([]byte("{}"), []byte(body), model, false)
+					cfg := gjson.GetBytes(out, "generationConfig.thinkingConfig")
+					if row.model == "gemini-2.5-pro" {
+						require.Equal(t, want, cfg.Get("thinkingBudget").String(), efforts[i])
+						require.False(t, cfg.Get("thinkingLevel").Exists())
+					} else {
+						require.Equal(t, want, cfg.Get("thinkingLevel").String(), efforts[i])
+						require.False(t, cfg.Get("thinkingBudget").Exists())
+					}
+				}
+			})
+		}
+	}
+	for _, suffix := range strings.Fields("image tts embedding live audio minimal low medium high xhigh max tiered") {
+		out := applyGeminiCompatThinkingConfig([]byte("{}"), []byte(`{"output_config":{"effort":"medium"}}`), "gemini-helium-"+suffix, false)
+		require.JSONEq(t, "{}", string(out), suffix)
+	}
+}
+
+func TestGeminiEffortForward(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, model := range []string{"gemini-4-helium", "gemini-4-hydrogen"} {
+		for _, effort := range strings.Fields("minimal low medium high xhigh max") {
+			want := effort
+			if effort == "max" {
+				want = "xhigh"
+			}
+			if effort == "minimal" && model == "gemini-4-hydrogen" {
+				want = "low"
+			}
+			for _, protocol := range []struct {
+				path, format string
+				forward      func(*GeminiMessagesCompatService, context.Context, *gin.Context, *Account, []byte) (*ForwardResult, error)
+			}{
+				{"/v1/chat/completions", `{"model":"%s","reasoning_effort":"%s","messages":[{"role":"user","content":"hi"}]}`, (*GeminiMessagesCompatService).ForwardAsChatCompletions},
+				{"/v1/responses", `{"model":"%s","reasoning":{"effort":"%s"},"input":"hi","store":false}`, (*GeminiMessagesCompatService).ForwardAsResponses},
+				{"/v1/messages", `{"model":"%s","output_config":{"effort":"%s"},"max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`, (*GeminiMessagesCompatService).Forward},
+			} {
+				t.Run(model+"/"+effort+protocol.path, func(t *testing.T) {
+					upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+						StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}`)),
+					}}}
+					svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
+					body := []byte(fmt.Sprintf(protocol.format, model, effort))
+					c, recorder := newAntigravityCompatContext(http.MethodPost, protocol.path, body)
+					result, err := protocol.forward(svc, context.Background(), c, geminiCompatThinkingTestAccount(), body)
+					require.NoError(t, err)
+					require.Equal(t, http.StatusOK, recorder.Code)
+					require.Len(t, upstream.requestBodies, 1)
+					require.Equal(t, want, gjson.GetBytes(upstream.requestBodies[0], "generationConfig.thinkingConfig.thinkingLevel").String())
+					require.Equal(t, want, optionalStringValue(result.ReasoningEffort))
+					require.Equal(t, effort, optionalStringValue(result.RequestedReasoningEffort))
+				})
+			}
+		}
+	}
+}
+
+func TestR1GeminiBridge(t *testing.T) { checkGeminiEffortBridge(t, "medium", "medium", "medium") }
+
+func TestR2GeminiAliases(t *testing.T) {
+	for _, alias := range []string{"xhigh", "x-high", "x_high", "extrahigh"} {
+		checkGeminiEffortBridge(t, alias, "xhigh", "xhigh")
+	}
+	checkGeminiEffortBridge(t, "ultra", "max", "xhigh")
+}
+
+func checkGeminiEffortBridge(t *testing.T, effort, requested, want string) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	const model = "gemini-4-neon"
+	for _, protocol := range []struct {
+		path, format string
+		forward      func(*GeminiMessagesCompatService, context.Context, *gin.Context, *Account, []byte) (*ForwardResult, error)
+	}{
+		{"/v1/chat/completions", `{"model":"%s","reasoning":{"effort":"%s"},"messages":[{"role":"user","content":"hi"}]}`, (*GeminiMessagesCompatService).ForwardAsChatCompletions},
+		{"/v1/responses", `{"model":"%s","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"%s"}}],"store":false}`, (*GeminiMessagesCompatService).ForwardAsResponses},
+		{"/v1/messages", `{"model":"%s","output_config":{"effort":"%s"},"max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`, (*GeminiMessagesCompatService).Forward},
+	} {
+		t.Run(model+"/"+effort+protocol.path, func(t *testing.T) {
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}`)),
+			}}}
+			svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
+			body := []byte(fmt.Sprintf(protocol.format, model, effort))
+			c, recorder := newAntigravityCompatContext(http.MethodPost, protocol.path, body)
+			result, err := protocol.forward(svc, context.Background(), c, geminiCompatThinkingTestAccount(), body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Len(t, upstream.requestBodies, 1)
+			require.Equal(t, want, gjson.GetBytes(upstream.requestBodies[0], "generationConfig.thinkingConfig.thinkingLevel").String())
+			require.Equal(t, want, optionalStringValue(result.ReasoningEffort))
+			require.Equal(t, requested, optionalStringValue(result.RequestedReasoningEffort))
+		})
+	}
 }

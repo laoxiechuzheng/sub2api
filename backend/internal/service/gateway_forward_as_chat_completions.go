@@ -77,6 +77,12 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
+	if account.Platform == PlatformAnthropic {
+		responsesReq.ClaudeEffortCeiling = claudeEffortCeiling(ctx, parsed)
+	}
+	if isKiroDirectModeAccount(account) {
+		applyKiroThinkingAliasDefault(responsesReq, originalModel)
+	}
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(responsesReq)
 	if err != nil {
 		if isClaude55SignedThinkingModel(mappedModel) {
@@ -132,17 +138,17 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
 	var (
-		token         string
-		tokenType     string
-		proxyURL      string
-		upstreamReq   *http.Request
-		forwardedBody []byte
-		resp          *http.Response
-		// reasoningEffort 在 Kiro 直连路径上保持 nil（无上游请求体可回读）。
+		token           string
+		tokenType       string
+		proxyURL        string
+		upstreamReq     *http.Request
+		forwardedBody   []byte
+		resp            *http.Response
 		reasoningEffort *string
 	)
 	kiroDirect := isKiroDirectModeAccount(account)
 	if kiroDirect {
+		reasoningEffort = kiroEffectiveReasoningEffort(anthropicBody, mappedModel, originalModel, c.Request.Header)
 		var group *Group
 		if parsed != nil {
 			group = parsed.Group
@@ -207,8 +213,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		}
 
 		// Bill the final Anthropic effort after conversion and account normalization.
-		// For example, OpenAI xhigh is forwarded as output_config.effort=max.
-		reasoningEffort = NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
+		reasoningEffort = nativeAnthropicWireEffort(forwardedBody)
 		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -232,7 +237,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 				resp = retryResp
 				if resp.StatusCode < 400 {
 					forwardedBody = retryWireBody
-					reasoningEffort = NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
+					reasoningEffort = nativeAnthropicWireEffort(forwardedBody)
 					reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 				} else {
 					respBody, _ = s.readUpstreamErrorBody(resp)
@@ -323,6 +328,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		case errors.As(handleErr, &sseErr):
 			outputStarted := c.Writer.Size() != writerSizeBeforeStream
 			if kiroResult, handled, kiroErr := s.handleKiroStreamErrorEvent(ctx, c, account, resp, anthropicBody, originalModel, mappedModel, mappedModel, startTime, sseErr.RawData, outputStarted, writeKiroCCError); handled {
+				if kiroResult != nil {
+					kiroResult.ReasoningEffort = reasoningEffort
+				}
 				return kiroResult, kiroErr
 			}
 			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, outputStarted, sseErr.SafeToFailoverAfterWrite)

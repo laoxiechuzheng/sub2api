@@ -121,9 +121,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
 	}
 
-	chatBody, err := json.Marshal(chatReq)
+	chatBody, err := marshalChatFallbackRequest(chatReq, account, body)
 	if err != nil {
-		return nil, fmt.Errorf("marshal chat completions fallback request: %w", err)
+		return nil, err
 	}
 	chatBody, err = s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, chatBody)
 	if err != nil {
@@ -571,4 +571,53 @@ func ensureDeepSeekChatReasoningPlaceholders(account *Account, body []byte) []by
 		updated = next
 	}
 	return updated
+}
+
+// Both compatibility paths share the final provider scale. Messages requests
+// have no Responses input history, so they pass nil for responsesBody.
+// The Chat wire format loses input items. Carry the last recognized update
+// across conversion before either route applies its provider-specific limits.
+func applyChatTurnEffort(chatReq *apicompat.ChatCompletionsRequest, responsesBody []byte) {
+	if _, latest := latestResponsesInputEffort(responsesBody, recognizedResponsesEffort(chatReq.Model)); latest != "" {
+		if isGPT63PersistentEffort(chatReq.Model, latest) {
+			chatReq.ReasoningEffort = "disabled"
+		} else if grokSupportsReasoningEffort(chatReq.Model) {
+			chatReq.ReasoningEffort = latest
+		} else {
+			chatReq.ReasoningEffort = canonicalRequestedEffort(latest)
+		}
+	}
+}
+
+func marshalChatFallbackRequest(chatReq *apicompat.ChatCompletionsRequest, account *Account, responsesBody []byte) ([]byte, error) {
+	upstreamModel := chatReq.Model
+	applyChatTurnEffort(chatReq, responsesBody)
+	chatBody, err := json.Marshal(chatReq)
+	if err != nil {
+		return nil, fmt.Errorf("marshal chat completions fallback request: %w", err)
+	}
+	if account.Platform == PlatformOpenAI && responsesBody != nil {
+		chatBody, err = normalizeOpenAIWireEffort(chatBody, account, upstreamModel)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); normalized {
+		chatBody = normalizedBody
+	}
+	if account.Platform == PlatformGrok {
+		chatBody, err = stripGrokChatPromptCacheKey(chatBody)
+		if err != nil {
+			return nil, fmt.Errorf("strip Grok prompt cache key: %w", err)
+		}
+		chatBody, err = normalizeGrokChatReasoningEffort(chatBody, upstreamModel)
+		if err != nil {
+			return nil, fmt.Errorf("normalize Grok chat reasoning effort: %w", err)
+		}
+		chatBody, err = sanitizeGrokUnsupportedFields(chatBody)
+		if err != nil {
+			return nil, fmt.Errorf("sanitize Grok chat fields: %w", err)
+		}
+	}
+	return chatBody, nil
 }

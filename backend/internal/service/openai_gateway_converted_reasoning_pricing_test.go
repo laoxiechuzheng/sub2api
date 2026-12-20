@@ -25,7 +25,8 @@ func TestOpenAINativeAnthropicReasoningPricingUsesForwardedEffort(t *testing.T) 
 				wantEffort string
 				wantCost   float64
 			}{
-				{"xhigh", "max", 3},
+				{"max", "max", 3},
+				{"xhigh", "xhigh", 2},
 				{"high", "high", 2},
 				{"", "", 1},
 			} {

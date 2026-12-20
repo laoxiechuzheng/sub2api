@@ -9,7 +9,12 @@ describe('formatReasoningEffort', () => {
   it('title-cases known effort values', () => {
     expect(formatReasoningEffort('max')).toBe('Max')
     expect(formatReasoningEffort('x-high')).toBe('XHigh')
+    expect(formatReasoningEffort('minimal')).toBe('Minimal')
+    expect(formatReasoningEffort('none')).toBe('None')
+    expect(formatReasoningEffort('')).toBe('-')
+    expect(formatReasoningEffort('   ')).toBe('-')
     expect(formatReasoningEffort(null)).toBe('-')
+    expect(formatReasoningEffort(undefined)).toBe('-')
   })
 })
 
@@ -20,6 +25,10 @@ describe('formatReasoningEffortMapping', () => {
   })
 
   it('shows requested then forwarded when mapping changed the value', () => {
+    expect(formatReasoningEffortMapping('minimal', 'low')).toBe('Minimal → Low')
+    expect(formatReasoningEffortMapping('none', 'low')).toBe('None → Low')
+    expect(formatReasoningEffortMapping('minimal', 'minimal')).toBe('Minimal')
+    expect(formatReasoningEffortMapping(null, null)).toBe('-')
     expect(formatReasoningEffortMapping('max', 'xhigh')).toBe('Max → XHigh')
     expect(formatReasoningEffortMapping('high', 'medium')).toBe('High → Medium')
   })

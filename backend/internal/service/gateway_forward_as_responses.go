@@ -88,8 +88,14 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
+	if account.Platform == PlatformAnthropic {
+		responsesReq.ClaudeEffortCeiling = claudeEffortCeiling(ctx, parsed)
+	}
 	responsesReq.KiroCompat = account.Platform == PlatformKiro
 	markKiroResponsesCompat(c, responsesReq.KiroCompat)
+	if isKiroDirectModeAccount(account) {
+		applyKiroThinkingAliasDefault(&responsesReq, originalModel)
+	}
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
 	if err != nil {
 		if isClaude55SignedThinkingModel(mappedModel) {
@@ -101,10 +107,6 @@ func (s *GatewayService) ForwardAsResponses(
 	// 3. Force upstream streaming (Anthropic works best with streaming)
 	anthropicReq.Stream = true
 	reqStream := true
-
-	reasoningEffort := ExtractResponsesReasoningEffortFromBody(body, mappedModel, originalModel)
-	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 mapping 完成之后。
-	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, mappedModel)
 
 	// 4b. Codex remote compaction v2：input 里带 compaction_trigger 的请求不是普通
 	// 轮次，而是"把前文压缩成摘要"。Anthropic 协议族没有原生 compact 端点，转换器
@@ -124,6 +126,10 @@ func (s *GatewayService) ForwardAsResponses(
 		anthropicReq.ToolChoice = json.RawMessage(`{"type":"none"}`)
 		// 摘要不需要思考块，省 token 也避免 thinking 与 tool_choice 的组合限制。
 		anthropicReq.Thinking = nil
+		if isKiroDirectModeAccount(account) {
+			// Explicitly suppress effort-only requests and -thinking aliases during compact.
+			anthropicReq.Thinking = &apicompat.AnthropicThinking{Type: "disabled"}
+		}
 		// Codex 的 compact 请求不带 max_output_tokens，会落到转换器的 8192 默认值；
 		// 对覆盖数十万 token 前文的结构化摘要偏紧，容易被截断。
 		if anthropicReq.MaxTokens < compactionMinMaxTokens {
@@ -166,17 +172,19 @@ func (s *GatewayService) ForwardAsResponses(
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
 	var (
-		token         string
-		tokenType     string
-		proxyURL      string
-		upstreamReq   *http.Request
-		forwardedBody []byte
-		resp          *http.Response
+		token           string
+		tokenType       string
+		proxyURL        string
+		upstreamReq     *http.Request
+		forwardedBody   []byte
+		reasoningEffort *string
+		resp            *http.Response
 	)
 	kiroDirect := isKiroDirectModeAccount(account)
 	// compactionRetry 只在 Kiro 压缩请求上设置：上游确认超限后截断工具输出重试一次。
 	var compactionRetry func() (*http.Response, error)
 	if kiroDirect {
+		reasoningEffort = kiroEffectiveReasoningEffort(anthropicBody, mappedModel, originalModel, c.Request.Header)
 		var group *Group
 		if parsed != nil {
 			group = parsed.Group
@@ -248,8 +256,7 @@ func (s *GatewayService) ForwardAsResponses(
 		}
 
 		// Bill the final Anthropic effort after conversion and account normalization.
-		// For example, OpenAI xhigh is forwarded as output_config.effort=max.
-		reasoningEffort = NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
+		reasoningEffort = nativeAnthropicWireEffort(forwardedBody)
 		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -287,7 +294,7 @@ func (s *GatewayService) ForwardAsResponses(
 				resp = retryResp
 				if resp.StatusCode < 400 {
 					forwardedBody = retryWireBody
-					reasoningEffort = NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
+					reasoningEffort = nativeAnthropicWireEffort(forwardedBody)
 					reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 				} else {
 					respBody, _ = s.readUpstreamErrorBody(resp)
@@ -399,6 +406,9 @@ func (s *GatewayService) ForwardAsResponses(
 		case errors.As(handleErr, &sseErr):
 			outputStarted := c.Writer.Size() != writerSizeBeforeStream
 			if kiroResult, handled, kiroErr := s.handleKiroStreamErrorEvent(ctx, c, account, resp, anthropicBody, originalModel, mappedModel, mappedModel, startTime, sseErr.RawData, outputStarted, writeKiroResponsesError); handled {
+				if kiroResult != nil {
+					kiroResult.ReasoningEffort = reasoningEffort
+				}
 				return kiroResult, kiroErr
 			}
 			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, outputStarted, sseErr.SafeToFailoverAfterWrite)

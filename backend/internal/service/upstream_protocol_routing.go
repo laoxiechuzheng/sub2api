@@ -131,6 +131,7 @@ func (s *OpenAIGatewayService) convertResponsesShapedChatBody(body []byte) ([]by
 	if err != nil {
 		return nil, fmt.Errorf("convert responses-shaped chat completions request: %w", err)
 	}
+	applyChatTurnEffort(chatReq, body)
 	chatBody, err := json.Marshal(chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal converted chat completions request: %w", err)

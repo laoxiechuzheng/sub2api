@@ -100,7 +100,7 @@ func TestApplyOpenAICompatModelNormalization(t *testing.T) {
 
 		require.Equal(t, "gpt-5.4", req.Model)
 		require.NotNil(t, req.OutputConfig)
-		require.Equal(t, "max", req.OutputConfig.Effort)
+		require.Equal(t, "xhigh", req.OutputConfig.Effort)
 	})
 
 	t.Run("explicit output config wins over model suffix", func(t *testing.T) {
@@ -2355,4 +2355,28 @@ func TestForwardAsAnthropic_AstraContinuationRestoresHistoryAndDisablesUnsupport
 	}
 	require.False(t, isOpenAICompatPreviousResponseUnsupported(http.StatusUnauthorized, "previous_response_id is not available for this user", nil))
 	require.False(t, isOpenAICompatPreviousResponseUnsupported(http.StatusBadRequest, "The model is not available for this user", nil))
+}
+
+func TestCompatReasoningSuffixFidelity(t *testing.T) {
+	for _, model := range []string{"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"} {
+		for _, effort := range []string{"max", "xhigh", "minimal", "none"} {
+			t.Run(model+"-"+effort, func(t *testing.T) {
+				req := &apicompat.AnthropicRequest{Model: model + "-" + effort}
+				applyOpenAICompatModelNormalization(req)
+				require.Equal(t, model, req.Model)
+				if effort == "none" {
+					require.Nil(t, req.OutputConfig)
+					require.NotNil(t, req.Thinking)
+					require.Equal(t, "disabled", req.Thinking.Type)
+					return
+				}
+				require.NotNil(t, req.OutputConfig)
+				require.Equal(t, effort, req.OutputConfig.Effort)
+			})
+		}
+	}
+	req := &apicompat.AnthropicRequest{Model: "gpt-5.1-codex-max"}
+	applyOpenAICompatModelNormalization(req)
+	require.Equal(t, "gpt-5.1-codex-max", req.Model)
+	require.Nil(t, req.OutputConfig)
 }

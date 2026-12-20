@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropictokenizer"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	kiropkg "github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/cespare/xxhash/v2"
@@ -128,7 +129,25 @@ func kiroFailoverFromOpenErr(c *gin.Context, account *Account, err error) *Upstr
 	return failoverErr
 }
 
-func (s *GatewayService) forwardKiroMessages(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest, startTime time.Time) (*ForwardResult, error) {
+// A signed-thinking bridge supplies a default effort even when the client
+// omitted it. Preserve the Kiro alias default before that conversion.
+func applyKiroThinkingAliasDefault(req *apicompat.ResponsesRequest, originalModel string) {
+	if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(originalModel)), "-thinking") || !isClaude55SignedThinkingModel(req.Model) {
+		return
+	}
+	if req.Reasoning == nil {
+		req.Reasoning = &apicompat.ResponsesReasoning{}
+	}
+	if req.Reasoning.Effort == "" {
+		req.Reasoning.Effort = "high"
+	}
+}
+
+func kiroEffectiveReasoningEffort(body []byte, mappedModel, requestModel string, headers http.Header) *string {
+	return kiropkg.EffectiveReasoningEffort(prepareKiroPayloadBodyForRequestModel(body, requestModel), resolveKiroUpstreamModel(mappedModel), headers)
+}
+
+func (s *GatewayService) forwardKiroMessages(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest, startTime time.Time) (forwarded *ForwardResult, forwardErr error) {
 	if account == nil || parsed == nil {
 		return nil, fmt.Errorf("kiro forward: missing account or request")
 	}
@@ -158,6 +177,18 @@ func (s *GatewayService) forwardKiroMessages(ctx context.Context, c *gin.Context
 		parsedForEmulation.Model = mappedModel
 		return s.handleWebSearchEmulation(ctx, c, account, parsedForEmulation)
 	}
+
+	// Cover streamed, buffered, WebSearch and partially billed responses. Avoid
+	// restoring a stripped effort in the Messages handler, but leave retries intact.
+	effort := kiroEffectiveReasoningEffort(body, mappedModel, originalModel, c.Request.Header)
+	defer func() {
+		if forwarded != nil {
+			forwarded.ReasoningEffort = effort
+			if effort == nil {
+				parsed.OutputEffort = ""
+			}
+		}
+	}()
 
 	if parsed.Stream {
 		resp, _, err := s.openKiroAnthropicStreamResponse(ctx, account, parsed, body, mappedModel, originalModel, c.Request.Header, parsed.Group, nil)
@@ -359,8 +390,8 @@ func (s *GatewayService) openKiroAnthropicStreamResponse(ctx context.Context, ac
 			plan = s.prepareKiroCacheEmulationUsage(ctx, account, group, anthropicBody, mappedModel, inputTokens)
 		}
 		pr, pw := io.Pipe()
-		headers := make(http.Header)
-		headers.Set("Content-Type", "text/event-stream")
+		streamHeaders := make(http.Header)
+		streamHeaders.Set("Content-Type", "text/event-stream")
 		go func() {
 			streamErr := s.streamKiroWebSearchAsAnthropic(attemptCtx, account, anthropicBody, mappedModel, requestModel, token, inputTokens, headers, pw, plan)
 			if streamErr != nil {
@@ -372,7 +403,7 @@ func (s *GatewayService) openKiroAnthropicStreamResponse(ctx context.Context, ac
 		}()
 		return &http.Response{
 			StatusCode: http.StatusOK,
-			Header:     headers,
+			Header:     streamHeaders,
 			Body:       pr,
 		}, inputTokens, nil
 	}

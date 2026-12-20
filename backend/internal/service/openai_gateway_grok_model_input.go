@@ -37,6 +37,9 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 	if err := decoder.Decode(&items); err != nil {
 		return nil, fmt.Errorf("parse Grok Responses model input: %w", err)
 	}
+	model := gjson.GetBytes(body, "model").Str
+	supportsEffort := grokSupportsReasoningEffort(model)
+	var activeEffort string
 	callIDs, outputIDs := pairGrokReplayCallIDs(items)
 	filtered := make([]any, 0, len(items))
 	pendingOutputImages := make([]grokToolOutputImage, 0)
@@ -70,6 +73,23 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 		pendingOutputImages = pendingOutputImages[:0]
 
 		switch itemType {
+		case responsesConfigurationUpdate:
+			// Normalize every historical value for the xAI decoder. Only the last
+			// valid update controls this turn, and other update fields must survive.
+			if reasoning, ok := item["reasoning"].(map[string]any); ok {
+				if raw, exists := reasoning["effort"]; exists {
+					value, _ := raw.(string)
+					if normalized, keep := normalizeGrokReasoningEffortValue(value, model); supportsEffort && keep {
+						reasoning["effort"] = normalized
+						activeEffort = normalized
+					} else {
+						delete(reasoning, "effort")
+						if len(reasoning) == 0 {
+							delete(item, "reasoning")
+						}
+					}
+				}
+			}
 		case "agent_message":
 			content, err := json.Marshal(item["content"])
 			if err != nil {
@@ -170,6 +190,20 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 	updated, err := sjson.SetRawBytes(body, "input", encoded)
 	if err != nil {
 		return nil, fmt.Errorf("set Grok Responses model input: %w", err)
+	}
+	// Mirror the active choice at the top level for decoders which only read
+	// the Responses reasoning object. Keep any existing flat value consistent.
+	if activeEffort != "" {
+		updated, err = sjson.SetBytes(updated, "reasoning.effort", activeEffort)
+		if err != nil {
+			return nil, err
+		}
+		if gjson.GetBytes(updated, "reasoning_effort").Exists() {
+			updated, err = sjson.SetBytes(updated, "reasoning_effort", activeEffort)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	return updated, nil
 }

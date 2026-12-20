@@ -2047,29 +2047,52 @@ func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte,
 		return body, false
 	}
 
-	path := "reasoning.effort"
-	raw := strings.TrimSpace(gjson.GetBytes(body, path).String())
-	if raw == "" {
-		path = "reasoning_effort"
-		raw = strings.TrimSpace(gjson.GetBytes(body, path).String())
+	root := parseRawJSONView(body)
+	flat, nested := root.Get("reasoning_effort"), root.Get("reasoning.effort")
+	raw := strings.TrimSpace(nested.Str)
+	if value := strings.TrimSpace(flat.Str); value != "" && (raw == "" || prefersFlatChatEffort(root)) {
+		raw = value
 	}
 	if raw == "" {
 		return body, false
 	}
-
+	// A dual-field Chat request must resolve even an off/minimum alias
+	// to one supported tier. Preserve the existing single-field policy contract.
+	if flat.Exists() && nested.Exists() && prefersFlatChatEffort(root) {
+		switch normalizeEffortToken(raw) {
+		case "none", "minimal", "disabled", "off":
+			raw = "low"
+		}
+	}
 	mapped := normalizeGLMOpenAIReasoningEffort(raw)
 	if isGLMThreeTierForcedThinkingModel(mappedModel) && mapped == "high" && normalizeEffortToken(raw) == "low" {
 		mapped = "low"
 	}
-	if mapped == "" || mapped == raw {
+	if mapped == "" {
 		return body, false
 	}
 
-	modified, err := sjson.SetBytes(body, path, mapped)
-	if err != nil {
-		return body, false
+	// Preserve provider metadata such as reasoning.summary. If both spellings
+	// were present, neither may retain an unsupported or conflicting value.
+	out := body
+	changed := false
+	for _, field := range []struct {
+		path  string
+		value gjson.Result
+	}{
+		{"reasoning_effort", flat}, {"reasoning.effort", nested},
+	} {
+		if !field.value.Exists() || field.value.Str == mapped {
+			continue
+		}
+		updated, err := sjson.SetBytes(out, field.path, mapped)
+		if err != nil {
+			return body, false
+		}
+		out = updated
+		changed = true
 	}
-	return modified, true
+	return out, changed
 }
 
 func normalizeEffortToken(raw string) string {
@@ -2096,7 +2119,7 @@ func normalizeGLMOpenAIReasoningEffort(raw string) string {
 	switch value {
 	case "low", "medium", "high":
 		return "high"
-	case "xhigh", "extrahigh", "max", "ultracode":
+	case "xhigh", "extrahigh", "max", "ultra", "ultracode":
 		return "max"
 	default:
 		return ""

@@ -173,3 +173,125 @@ func TestCompositeCrossFamilyPoolResponsesEnforcesGroupImageGenerationGate(t *te
 	require.Contains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
 	require.Empty(t, h.openAIUpstream.snapshot())
 }
+
+func TestR1ClaudePolicyIntersection(t *testing.T) {
+	for _, platform := range []string{service.PlatformComposite, service.PlatformAnthropic} {
+		for _, tc := range []struct{ raw, cap, mode, want string }{{"max", "xhigh", "downgrade", "high"}, {"x-high", "xhigh", "downgrade", "high"}, {"ultra", "medium", "deny", ""}, {"ultra", "medium", "downgrade", "medium"}} {
+			t.Run(platform+tc.raw+tc.mode, func(t *testing.T) {
+				a := poolAnthropicAccount(44202, 41011, 0)
+				a.Credentials["model_mapping"] = map[string]any{"my-model": "claude-opus-4-6"}
+				h := newCompositePoolMessagesHarness(t, []*service.Account{a})
+				h.group.Platform = platform
+				h.group.MaxReasoningEffort = tc.cap
+				h.group.MaxReasoningEffortOverLimit = tc.mode
+				h.gwUpstream.respond = func(compositePoolUpstreamCall, int) *http.Response { return anthropicMessagesOKResponse() }
+				var candidates []string
+				if platform == service.PlatformComposite {
+					candidates = []string{service.PlatformAnthropic, service.PlatformKimi}
+				}
+				c, rec := h.newRequest(t, "/v1/messages", fmt.Sprintf(`{"model":"my-model","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"output_config":{"effort":%q}}`, tc.raw), candidates...)
+				h.handler.Messages(c)
+				calls := h.gwUpstream.snapshot()
+				if tc.want == "" {
+					require.Equal(t, 403, rec.Code)
+					require.Empty(t, calls)
+					return
+				}
+				require.Equal(t, 200, rec.Code, rec.Body.String())
+				require.Len(t, calls, 1)
+				require.Equal(t, tc.want, gjson.GetBytes(calls[0].Body, "output_config.effort").String())
+				logs := h.usageRepo.snapshot()
+				require.Len(t, logs, 1)
+				req := "max"
+				if tc.raw == "x-high" {
+					req = "xhigh"
+				}
+				require.Equal(t, &req, logs[0].RequestedReasoningEffort)
+				require.Equal(t, &tc.want, logs[0].ReasoningEffort)
+			})
+		}
+	}
+}
+
+func TestR1MessagesMixedAndCollectedEffort(t *testing.T) {
+	const neon = "gemini-4-neon"
+	const sonnet = "claude-sonnet-4-6"
+	const hello = `{"role":"user","content":"hello"}`
+	for _, tc := range []struct{ name, group, model, wire, raw, actual, retry string }{
+		{"mixed", service.PlatformGemini, neon, neon + "-medium", "medium", "medium", ""},
+		{"tiered", service.PlatformGemini, neon, neon + "-tiered", "max", "", ""},
+		{"budget_only", service.PlatformGemini, "gemini-2.5-pro", "gemini-2.5-pro", "max", "", ""},
+		{"missing_signature", service.PlatformAnthropic, sonnet, sonnet, "max", "", ""},
+		{"signature_retry", service.PlatformAnthropic, sonnet, sonnet, "max", "", "Corrupted thought signature."},
+		{"budget_retry", service.PlatformAnthropic, sonnet, sonnet, "max", "", "thinking.budget_tokens must be >= 1024"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapping := map[string]any{tc.model: tc.wire}
+			if tc.name == "mixed" {
+				mapping = map[string]any{neon: neon, neon + "-medium": neon + "-medium", neon + "-high": neon + "-high"}
+			}
+			a := poolAnthropicAccount(44119, 41011, 0)
+			a.Platform = service.PlatformAntigravity
+			a.Type = service.AccountTypeOAuth
+			a.Extra = map[string]any{"mixed_scheduling": true}
+			a.Credentials = map[string]any{"project_id": "project-test", "access_token": "test", "model_mapping": mapping}
+			if tc.name == "budget_only" {
+				a.Platform = service.PlatformGemini
+				a.Type = service.AccountTypeAPIKey
+				a.Credentials = map[string]any{"api_key": "test", "model_mapping": mapping}
+			}
+			h := newCompositePoolMessagesHarness(t, []*service.Account{a})
+			h.group.Platform = tc.group
+			h.handler.antigravityGatewayService = service.NewAntigravityGatewayService(nil, nil, nil, service.NewAntigravityTokenProvider(nil, nil, nil), nil, h.gwUpstream, service.NewSettingService(&ingressRejectSettingRepo{}, h.handler.cfg), nil)
+			h.handler.geminiCompatService = service.NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, h.gwUpstream, h.handler.antigravityGatewayService, h.handler.cfg)
+			h.gwUpstream.respond = func(_ compositePoolUpstreamCall, i int) *http.Response {
+				code, ct, data := 200, "application/json", `{"responseId":"resp_test","candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3}}`
+				if i == 0 && tc.retry != "" {
+					code = 400
+					data = fmt.Sprintf(`{"error":{"message":%q}}`, tc.retry)
+				} else if a.Platform == service.PlatformAntigravity {
+					ct = "text/event-stream"
+					data = `data: {"response":` + data + "}\n\n"
+				}
+				return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": []string{ct}}, Body: io.NopCloser(strings.NewReader(data))}
+			}
+			msgs := hello
+			if tc.name == "missing_signature" {
+				msgs = hello + `,{"role":"assistant","content":[{"type":"thinking","thinking":"old"},{"type":"text","text":"old reply"}]},` + hello
+			}
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":64000,"messages":[%s],"thinking":{"type":"enabled","budget_tokens":4096},"output_config":{"effort":%q}}`, tc.model, msgs, tc.raw)
+			c, rec := h.newRequest(t, "/v1/messages", body)
+			h.handler.Messages(c)
+			require.Equal(t, 200, rec.Code, rec.Body.String())
+			require.Equal(t, "message", gjson.Get(rec.Body.String(), "type").String())
+			calls := h.gwUpstream.snapshot()
+			n := 1
+			if tc.retry != "" {
+				n = 2
+			}
+			require.Len(t, calls, n)
+			wire := gjson.ParseBytes(calls[n-1].Body)
+			if a.Platform == service.PlatformAntigravity {
+				require.Equal(t, tc.wire, wire.Get("model").String())
+				require.True(t, wire.Get("request.contents").IsArray())
+				require.False(t, wire.Get("request.messages").Exists())
+				if tc.name == "missing_signature" || tc.name == "signature_retry" {
+					require.False(t, wire.Get("request.generationConfig.thinkingConfig").Exists())
+				}
+				if tc.name == "budget_retry" {
+					require.EqualValues(t, service.BudgetRectifyBudgetTokens, wire.Get("request.generationConfig.thinkingConfig.thinkingBudget").Int())
+				}
+			} else {
+				require.Positive(t, wire.Get("generationConfig.thinkingConfig.thinkingBudget").Int())
+			}
+			logs := h.usageRepo.snapshot()
+			require.Len(t, logs, 1)
+			require.Equal(t, &tc.raw, logs[0].RequestedReasoningEffort)
+			if tc.actual == "" {
+				require.Nil(t, logs[0].ReasoningEffort)
+			} else {
+				require.Equal(t, &tc.actual, logs[0].ReasoningEffort)
+			}
+		})
+	}
+}

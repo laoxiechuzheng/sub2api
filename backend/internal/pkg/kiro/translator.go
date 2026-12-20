@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropictokenizer"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
@@ -577,10 +578,7 @@ func BuildKiroPayloadWithContext(claudeBody []byte, modelID, profileArn, origin 
 
 	messages := gjson.GetBytes(claudeBody, "messages")
 	filteredMessages := normalizeInlineSystemMessages(messages)
-	thinking := deriveThinkingDirective(claudeBody, headers)
-	if hasForcedClaudeToolChoice(claudeBody) {
-		thinking = nil
-	}
+	thinking := deriveThinkingDirective(claudeBody, modelID, headers)
 	if thinking != nil && hasTopP {
 		topP = clampFloat(topP, 0.95, 1)
 	}
@@ -597,10 +595,6 @@ func BuildKiroPayloadWithContext(claudeBody []byte, modelID, profileArn, origin 
 	structuredOutputTool, structuredOutputHint := buildStructuredOutputTool(claudeBody, &requestCtx)
 	toolChoiceHint := joinPromptHints(extractClaudeToolChoiceHint(claudeBody, &requestCtx), structuredOutputHint)
 	baseSystem := extractSystemPrompt(claudeBody)
-	if IsKiroGPTModel(modelID) {
-		thinking = nil
-		requestCtx.ThinkingEnabled = false
-	}
 	// Claude 4.6+ 的思考强度走 additionalModelRequestFields（官方 IDE 的
 	// thinking + output_config.effort）。同一套 <thinking_mode> 标签再写进提示词
 	// 没有协议作用，还会被 Kiro 反蒸馏当成要求输出思考过程，从而空答。
@@ -1680,21 +1674,67 @@ func normalizeInlineSystemMessages(messages gjson.Result) []gjson.Result {
 	return out
 }
 
-func deriveThinkingDirective(body []byte, headers http.Header) *thinkingDirective {
-	if override := thinkingDirectiveFromModel(gjson.GetBytes(body, "model").String()); override != nil {
-		return override
+// EffectiveReasoningEffort uses the same model, tool and header rules as the
+// payload builder. A nil result means no Claude thinking directive was sent.
+func EffectiveReasoningEffort(body []byte, modelID string, headers http.Header) *string {
+	if !strings.HasPrefix(PublicModelID(modelID), "claude-") {
+		return nil
 	}
-	switch thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String())); thinkingType {
+	thinking := deriveThinkingDirective(body, modelID, headers)
+	if thinking == nil {
+		return nil
+	}
+	effort := thinking.effectiveEffort()
+	return &effort
+}
+
+func (d *thinkingDirective) effectiveEffort() string {
+	if d.Effort != "" {
+		return d.Effort
+	}
+	if d.Mode == "adaptive" {
+		return "high"
+	}
+	return budgetToEffort(d.BudgetTokens)
+}
+
+func deriveThinkingDirective(body []byte, modelID string, headers http.Header) *thinkingDirective {
+	thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()))
+	if thinkingType == "disabled" || hasForcedClaudeToolChoice(body) || IsKiroGPTModel(modelID) {
+		return nil
+	}
+	// The alias in body.model carries a default; the mapped wire ID determines
+	// capabilities. Never infer effort from a bridge-generated budget if explicit.
+	for _, path := range []string{"output_config.effort", "reasoning.effort", "reasoning_effort"} {
+		raw := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).String()))
+		if raw == "" {
+			continue
+		}
+		if raw == "none" || raw == "disabled" {
+			return nil
+		}
+		effort, known := claude.ClampEffortForModel(PublicModelID(modelID), raw)
+		if !known {
+			switch raw {
+			case "minimal":
+				effort = "low"
+			case "low", "medium", "high", "xhigh", "max":
+				effort = raw
+			case "ultra":
+				effort = "max"
+			default:
+				return nil
+			}
+		}
+		if isOutputConfigPathModel(modelID) {
+			return &thinkingDirective{Mode: "adaptive", Effort: effort}
+		}
+		budget := map[string]int{"low": 4000, "medium": 10240, "high": 20000, "xhigh": 24576, "max": 32768}[effort]
+		return &thinkingDirective{Mode: "enabled", BudgetTokens: budget, Effort: effort}
+	}
+	switch thinkingType {
 	case "adaptive":
-		effort := strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String())
-		if effort == "" {
-			effort = "high"
-		}
-		budget := int(gjson.GetBytes(body, "thinking.budget_tokens").Int())
-		if budget <= 0 {
-			budget = 20000
-		}
-		return &thinkingDirective{Mode: "adaptive", BudgetTokens: budget, Effort: effort}
+		return &thinkingDirective{Mode: "adaptive", Effort: "high"}
 	case "enabled":
 		budget := int(gjson.GetBytes(body, "thinking.budget_tokens").Int())
 		if budget <= 0 {
@@ -1702,12 +1742,10 @@ func deriveThinkingDirective(body []byte, headers http.Header) *thinkingDirectiv
 		}
 		return &thinkingDirective{Mode: "enabled", BudgetTokens: budget}
 	}
-	if headers != nil {
-		if beta := headers.Get("Anthropic-Beta"); strings.Contains(beta, "interleaved-thinking") {
-			return &thinkingDirective{Mode: "enabled", BudgetTokens: 16000}
-		}
+	if fallback := thinkingDirectiveFromModel(gjson.GetBytes(body, "model").String()); fallback != nil {
+		return fallback
 	}
-	if effort := gjson.GetBytes(body, "reasoning_effort").String(); effort != "" && effort != "none" {
+	if strings.Contains(headers.Get("Anthropic-Beta"), "interleaved-thinking") {
 		return &thinkingDirective{Mode: "enabled", BudgetTokens: 16000}
 	}
 	return nil
@@ -1832,25 +1870,10 @@ func buildAdditionalModelRequestFields(thinking *thinkingDirective, modelID stri
 	if !isOutputConfigPathModel(modelID) {
 		return nil
 	}
-	if thinking.Mode == "adaptive" {
-		effort := strings.TrimSpace(thinking.Effort)
-		if effort == "" {
-			effort = "high"
-		}
-		return map[string]any{
-			"thinking":      map[string]any{"type": "adaptive", "display": "summarized"},
-			"output_config": map[string]any{"effort": effort},
-		}
+	return map[string]any{
+		"thinking":      map[string]any{"type": "adaptive", "display": "summarized"},
+		"output_config": map[string]any{"effort": thinking.effectiveEffort()},
 	}
-	// enabled 模式对 output_config 路径模型也映射为 adaptive + effort
-	if thinking.Mode == "enabled" {
-		effort := budgetToEffort(thinking.BudgetTokens)
-		return map[string]any{
-			"thinking":      map[string]any{"type": "adaptive", "display": "summarized"},
-			"output_config": map[string]any{"effort": effort},
-		}
-	}
-	return nil
 }
 
 // isOutputConfigPathModel 判断模型是否使用 output_config 路径（Claude 4.6+）。

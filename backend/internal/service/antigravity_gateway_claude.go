@@ -27,7 +27,13 @@ import (
 //	      └─ retryDelay <  7s → 等待后重试 1 次
 //	          ├─ 成功 → 正常返回
 //	          └─ 失败 → 设置模型限流 + 清除粘性绑定 → 切换账号
-func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte, isStickySession bool) (*ForwardResult, error) {
+func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte, isStickySession bool, options ...ForwardGeminiOption) (*ForwardResult, error) {
+	var forwardOpts forwardGeminiOptions
+	for _, apply := range options {
+		if apply != nil {
+			apply(&forwardOpts)
+		}
+	}
 	beginUpstreamResponseModelObservation(c)
 	// 上游透传账号直接转发，不走 OAuth token 刷新
 	if account.Type == AccountTypeUpstream {
@@ -102,6 +108,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	}
 
 	wireModel := antigravityWireModel(geminiBody, mappedModel)
+	effort := antigravityForwardedEffort(geminiBody, mappedModel, &claudeReq)
 
 	// Antigravity 上游只支持流式请求，统一使用 streamGenerateContent
 	// 如果客户端请求非流式，在响应处理阶段会收集完整流式响应后转换返回
@@ -124,8 +131,8 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		requestedModel:  originalModel,
 		mappedModel:     wireModel,
 		isStickySession: isStickySession, // Forward 由上层判断粘性会话
-		groupID:         0,               // Forward 方法没有 groupID，由上层处理粘性会话清除
-		sessionHash:     "",              // Forward 方法没有 sessionHash，由上层处理粘性会话清除
+		groupID:         forwardOpts.groupID,
+		sessionHash:     forwardOpts.sessionHash,
 	})
 	if err != nil {
 		// 检查是否是账号切换信号，转换为 UpstreamFailoverError 让 Handler 切换账号
@@ -179,6 +186,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 
 			for _, stage := range retryStages {
 				retryClaudeReq := claudeReq
+				retryClaudeReq.OutputConfig = nil // Repair must not reinstate the original effort budget.
 				retryClaudeReq.Messages = append([]antigravity.ClaudeMessage(nil), claudeReq.Messages...)
 
 				stripped, stripErr := stage.strip(&retryClaudeReq)
@@ -208,8 +216,8 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 					requestedModel:  originalModel,
 					mappedModel:     antigravityWireModel(retryGeminiBody, mappedModel),
 					isStickySession: isStickySession,
-					groupID:         0,  // Forward 方法没有 groupID，由上层处理粘性会话清除
-					sessionHash:     "", // Forward 方法没有 sessionHash，由上层处理粘性会话清除
+					groupID:         forwardOpts.groupID,
+					sessionHash:     forwardOpts.sessionHash,
 				})
 				if retryErr != nil {
 					// 重试命中账号级限流/配额耗尽时，循环返回切换信号：与 Gemini 路径一致转为 failover，
@@ -235,6 +243,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 				if retryResp.StatusCode < 400 {
 					_ = resp.Body.Close()
 					resp = retryResp
+					effort = antigravityForwardedEffort(retryGeminiBody, mappedModel, &retryClaudeReq)
 					respBody = nil
 					break
 				}
@@ -312,6 +321,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 				// 修正 claudeReq 的 thinking 参数（adaptive 模式不修正）
 				if claudeReq.Thinking == nil || claudeReq.Thinking.Type != "adaptive" {
 					retryClaudeReq := claudeReq
+					retryClaudeReq.OutputConfig = nil // Repair must not reinstate the original effort budget.
 					retryClaudeReq.Messages = append([]antigravity.ClaudeMessage(nil), claudeReq.Messages...)
 					// 创建新的 ThinkingConfig 避免修改原始 claudeReq.Thinking 指针
 					retryClaudeReq.Thinking = &antigravity.ThinkingConfig{
@@ -342,14 +352,15 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 							requestedModel:  originalModel,
 							mappedModel:     antigravityWireModel(retryGeminiBody, mappedModel),
 							isStickySession: isStickySession,
-							groupID:         0,
-							sessionHash:     "",
+							groupID:         forwardOpts.groupID,
+							sessionHash:     forwardOpts.sessionHash,
 						})
 						if retryErr == nil {
 							retryResp := retryResult.resp
 							if retryResp.StatusCode < 400 {
 								_ = resp.Body.Close()
 								resp = retryResp
+								effort = antigravityForwardedEffort(retryGeminiBody, mappedModel, &retryClaudeReq)
 								respBody = nil
 							} else {
 								retryBody := s.readUpstreamErrorBody(retryResp)
@@ -402,7 +413,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 				}
 			}
 
-			s.handleUpstreamErrorAfterRetryLoop(withAntigravityWireModel(ctx, wireModel), c, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, 0, "", isStickySession)
+			s.handleUpstreamErrorAfterRetryLoop(withAntigravityWireModel(ctx, wireModel), c, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, forwardOpts.groupID, forwardOpts.sessionHash, isStickySession)
 
 			// 精确匹配服务端配置类 400 错误，触发同账号重试 + failover
 			if resp.StatusCode == http.StatusBadRequest {
@@ -485,6 +496,8 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		Usage:                         *usage,
 		Model:                         originalModel,
 		UpstreamModel:                 billingModel,
+		ReasoningEffort:               effort,
+		RequestedReasoningEffort:      geminiRequestedEffort(ctx, body),
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 		Stream:                        claudeReq.Stream,

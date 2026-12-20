@@ -96,12 +96,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 
 	serviceTier := extractOpenAIServiceTierFromBody(body)
 
-	chatBody, err := json.Marshal(chatReq)
+	chatBody, err := marshalChatFallbackRequest(chatReq, account, nil)
 	if err != nil {
-		return nil, fmt.Errorf("marshal chat completions request: %w", err)
-	}
-	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); normalized {
-		chatBody = normalizedBody
+		return nil, err
 	}
 	if account.Platform == PlatformOpenAI {
 		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, chatBody)
@@ -119,6 +116,12 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if err := validateGPT61CompatRequest(chatBody, upstreamModel); err != nil {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
+	}
+	if account.Platform == PlatformOpenAI {
+		chatBody, err = normalizeOpenAIWireEffort(chatBody, account, upstreamModel)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Provider normalization and policy caps can both change the converted effort.
 	// Use the final outbound value for usage logs and billing.

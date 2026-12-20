@@ -13,7 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/google/uuid"
 )
 
@@ -141,6 +143,7 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 		// disable upstream thinking mode to avoid signature/structure validation errors.
 		reqCopy := *claudeReq
 		reqCopy.Thinking = nil
+		reqCopy.OutputConfig = nil
 		reqForConfig = &reqCopy
 	}
 	if targetModel != "" && targetModel != reqForConfig.Model {
@@ -775,46 +778,141 @@ func isAntigravityOpusHighTierModel(model string) bool {
 	lower := strings.ToLower(model)
 	return strings.HasPrefix(lower, "claude-opus-4-6") ||
 		strings.HasPrefix(lower, "claude-opus-4-7") ||
-		strings.HasPrefix(lower, "claude-opus-4-8")
+		strings.HasPrefix(lower, "claude-opus-4-8") || strings.HasPrefix(lower, "claude-opus-5")
 }
 
-// geminiVariantThinkingConfig leaves the effort to the selected variant.
-// Bare Gemini 4 Carbon accepts an optional thinkingLevel.
+// GeminiThinkingLevel applies the same model limits to Messages and Gemini compatibility requests.
+func GeminiThinkingLevel(model, tier string, budget int) string {
+	if strings.EqualFold(strings.TrimSpace(tier), "disabled") {
+		tier = "minimal"
+	} else if tier != "" {
+		tier = openai.CanonicalEffort(tier)
+		if tier == "" {
+			return ""
+		}
+		if tier == "none" {
+			tier = "minimal"
+		}
+	}
+
+	if tier == "" && budget > 0 {
+		switch {
+		case budget <= 1024:
+			tier = "low"
+		case budget <= 8192:
+			tier = "medium"
+		default:
+			tier = "high"
+		}
+	}
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	family := func(base string) bool { return name == base || strings.HasPrefix(name, base+"-") }
+	helium := family("gemini-helium") || family("gemini-4-helium")
+	version, _, _ := strings.Cut(strings.TrimPrefix(name, "gemini-"), "-")
+	major, _, _ := strings.Cut(version, ".")
+	flash3 := major == "3" && strings.Contains(name, "flash")
+	switch tier {
+	case "minimal":
+		if !helium && !flash3 {
+			return "low"
+		}
+	case "medium":
+		// Only legacy 3.x models other than Flash and 3.1 Pro require promotion.
+		if major == "3" && !flash3 && !family("gemini-3.1-pro") {
+			return "high"
+		}
+	case "xhigh", "max":
+		if helium || family("gemini-4-hydrogen") || family("gemini-4-neon") {
+			return "xhigh"
+		}
+		return "high"
+	}
+	return tier
+}
+
+func bareGeminiLevelModel(model string) bool {
+	rest, ok := strings.CutPrefix(model, "gemini-")
+	if !ok || gemini.ModelNameCarriesThinkingTier(model) {
+		return false
+	}
+	for _, kind := range []string{"image", "tts", "embedding", "live", "audio"} {
+		if strings.Contains(rest, kind) {
+			return false
+		}
+	}
+	version, _, _ := strings.Cut(rest, "-")
+	if version == "helium" {
+		return true
+	}
+	major, _, _ := strings.Cut(version, ".")
+	n, err := strconv.Atoi(major)
+	return err == nil && n >= 3
+}
+
 func geminiVariantThinkingConfig(req *ClaudeRequest, bareModel bool) *GeminiThinkingConfig {
 	cfg := &GeminiThinkingConfig{}
-	if req.Thinking != nil {
-		cfg.IncludeThoughts = req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive"
+	var tier string
+	var budget int
+	if req.OutputConfig != nil {
+		tier = strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort))
+	}
+	if t := req.Thinking; t != nil {
+		cfg.IncludeThoughts = t.Type == "enabled" || t.Type == "adaptive"
+		if t.Type == "disabled" {
+			tier = "minimal"
+		}
+		if t.Type == "enabled" {
+			budget = t.BudgetTokens
+		}
 	}
 	if bareModel {
-		if req.OutputConfig != nil {
-			switch strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)) {
-			case "none", "minimal", "low":
-				cfg.ThinkingLevel = "low"
-			case "medium":
-				cfg.ThinkingLevel = "medium"
-			case "high", "xhigh", "max":
-				cfg.ThinkingLevel = "high"
-			}
-		}
-		if req.Thinking != nil {
-			if req.Thinking.Type == "disabled" {
-				cfg.ThinkingLevel = "low"
-			} else if cfg.ThinkingLevel == "" && req.Thinking.Type == "enabled" && req.Thinking.BudgetTokens > 0 {
-				switch {
-				case req.Thinking.BudgetTokens <= 1024:
-					cfg.ThinkingLevel = "low"
-				case req.Thinking.BudgetTokens <= 8192:
-					cfg.ThinkingLevel = "medium"
-				default:
-					cfg.ThinkingLevel = "high"
-				}
-			}
-		}
+		cfg.ThinkingLevel = GeminiThinkingLevel(req.Model, tier, budget)
 	}
 	if !cfg.IncludeThoughts && cfg.ThinkingLevel == "" {
 		return nil
 	}
 	return cfg
+}
+
+// ClaudeThinkingEffort resolves the explicit tier used by Antigravity's budget-only API.
+func ClaudeThinkingEffort(model, raw string) string {
+	if !strings.HasPrefix(strings.ToLower(model), "claude-") {
+		return ""
+	}
+	if effort, ok := claude.ClampEffortForModel(model, raw); ok {
+		return effort
+	}
+	switch effort := strings.ToLower(strings.TrimSpace(raw)); effort {
+	case "minimal":
+		return "low"
+	case "ultra":
+		return "max"
+	case "low", "medium", "high", "xhigh", "max":
+		return effort
+	}
+	return ""
+}
+
+func claudeEffortBudget(req *ClaudeRequest) int {
+	if req.OutputConfig == nil || (req.Thinking != nil && req.Thinking.Type == "disabled") {
+		return 0
+	}
+	switch ClaudeThinkingEffort(req.Model, req.OutputConfig.Effort) {
+	case "low":
+		return 1024
+	case "medium":
+		return 8192
+	case "high":
+		if isAntigravityOpusHighTierModel(req.Model) {
+			return ClaudeAdaptiveHighThinkingBudgetTokens
+		}
+		return 10240
+	case "xhigh":
+		return 24576
+	case "max":
+		return 32768
+	}
+	return 0
 }
 
 func buildGenerationConfig(req *ClaudeRequest) *GeminiGenerationConfig {
@@ -834,27 +932,30 @@ func buildGenerationConfig(req *ClaudeRequest) *GeminiGenerationConfig {
 	}
 
 	// Fixed variants select effort by model ID. Keep legacy budgets on the
-	// dynamic -tiered variant and leave bare Carbon on its thinkingLevel path.
+	// dynamic -tiered variant and use thinkingLevel for bare Gemini 3+ models.
 	model := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "models/")
-	bareCarbon := model == "gemini-4-carbon"
+	bareLevel := bareGeminiLevelModel(model)
+	effortBudget := claudeEffortBudget(req)
 	fixedVariant := gemini.ModelNameCarriesThinkingTier(model) && !strings.HasSuffix(model, "-tiered")
-	if bareCarbon || fixedVariant {
-		config.ThinkingConfig = geminiVariantThinkingConfig(req, bareCarbon)
-	} else if req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive") {
+	if bareLevel || fixedVariant {
+		config.ThinkingConfig = geminiVariantThinkingConfig(req, bareLevel)
+	} else if effortBudget > 0 || (req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive")) {
 		config.ThinkingConfig = &GeminiThinkingConfig{
 			IncludeThoughts: true,
 		}
 
 		// - thinking.type=enabled：budget_tokens>0 用显式预算
 		// - thinking.type=adaptive：在 Antigravity 的高阶 Opus（4.6+）上覆写为 （24576）
-		budget := -1
-		if req.Thinking.BudgetTokens > 0 {
-			budget = req.Thinking.BudgetTokens
+		budget := effortBudget
+		if budget == 0 {
+			budget = -1
+			if req.Thinking.BudgetTokens > 0 {
+				budget = req.Thinking.BudgetTokens
+			}
+			if req.Thinking.Type == "adaptive" && isAntigravityOpusHighTierModel(req.Model) {
+				budget = ClaudeAdaptiveHighThinkingBudgetTokens
+			}
 		}
-		if req.Thinking.Type == "adaptive" && isAntigravityOpusHighTierModel(req.Model) {
-			budget = ClaudeAdaptiveHighThinkingBudgetTokens
-		}
-
 		// 正预算需要做上限与 max_tokens 约束；动态预算（-1）直接透传给上游。
 		if budget > 0 {
 			// gemini-2.5-flash 上限

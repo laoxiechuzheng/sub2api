@@ -1479,3 +1479,88 @@ func TestAnthropicToChatCompletionsRequest_ToolResultCacheControlVariants(t *tes
 		require.Equal(t, string(first.Messages[2].Content), string(second.Messages[2].Content))
 	})
 }
+
+func TestChatCompletionsViaResponsesGeminiEffort(t *testing.T) {
+	for _, effort := range []string{"minimal", "low", "medium", "high", "xhigh", "max"} {
+		t.Run(effort, func(t *testing.T) {
+			resp, err := ChatCompletionsToResponses(&ChatCompletionsRequest{
+				Model: "gemini-4-helium", ReasoningEffort: effort,
+				Messages: []ChatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+			})
+			require.NoError(t, err)
+			out, err := ResponsesToAnthropicRequest(resp)
+			require.NoError(t, err)
+			require.NotNil(t, out.OutputConfig)
+			require.Equal(t, effort, out.OutputConfig.Effort)
+			if effort == "low" || effort == "minimal" {
+				require.Nil(t, out.Thinking)
+			}
+		})
+	}
+}
+
+func TestAnthropicOpenAIBridgesMaxEffort(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{
+		{"gpt-5", "xhigh"},
+		{"gpt-5.2", "xhigh"},
+		{"gpt-5.4", "xhigh"},
+		{"openai/GPT5.4mini-2026-02-03-high-openai-compact", "xhigh"},
+		{"gpt-5.5-pro-openai-compact", "xhigh"},
+		{"gpt-5.5-pro-max", "xhigh"},
+		{"gpt-5.5-pro-2026-ab-03", "max"},
+		{"gpt-5.5-preview", "max"},
+		{"gpt-5.6-sol", "max"},
+		{"gpt-6-astra", "max"},
+		{"gpt-6.1-terra", "max"},
+		{"gpt-6.2-sol", "max"},
+		{"gpt-6.3-astra", "max"},
+		{"deepseek-reasoner", "max"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			req := &AnthropicRequest{
+				Model: tc.model, OutputConfig: &AnthropicOutputConfig{Effort: "max"},
+				Messages: []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+			}
+			resp, err := AnthropicToResponses(req)
+			require.NoError(t, err)
+			require.NotNil(t, resp.Reasoning)
+			require.Equal(t, tc.want, resp.Reasoning.Effort)
+			chat, err := AnthropicToChatCompletionsRequest(req)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, chat.ReasoningEffort)
+		})
+	}
+}
+
+func TestR1BridgeActiveEffort(t *testing.T) {
+	for _, model := range []string{"claude-opus-4-7", "claude-opus-5-5", "gemini-4-neon"} {
+		t.Run(model, func(t *testing.T) {
+			req := &ResponsesRequest{Model: model, Reasoning: &ResponsesReasoning{Effort: "high"}, Input: json.RawMessage(`[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"low"}},{"type":"configuration_update","reasoning":{"effort":"medium"}},{"type":"configuration_update","reasoning":{"effort":"unknown"}}]`)}
+			a, err := ResponsesToAnthropicRequest(req)
+			require.NoError(t, err)
+			require.NotNil(t, a.OutputConfig)
+			require.Equal(t, "medium", a.OutputConfig.Effort)
+			require.Equal(t, "high", req.Reasoning.Effort)
+		})
+	}
+	for _, raw := range []string{`{"reasoning":{"effort":"medium"}}`, `{"reasoning_effort":"medium","reasoning":{"effort":"high"}}`} {
+		var req ChatCompletionsRequest
+		require.NoError(t, json.Unmarshal([]byte(raw), &req))
+		r, err := ChatCompletionsToResponses(&req)
+		require.NoError(t, err)
+		require.NotNil(t, r.Reasoning)
+		require.Equal(t, "medium", r.Reasoning.Effort)
+	}
+}
+
+func TestR2EffortAliases(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{{"x-high", "xhigh"}, {"x_high", "xhigh"}, {"extrahigh", "xhigh"}, {"ultra", "max"}, {"Provider_Custom", "Provider_Custom"}} {
+		t.Run(tc.raw, func(t *testing.T) {
+			req := &ResponsesRequest{Model: "gemini-4-neon", Reasoning: &ResponsesReasoning{Effort: tc.raw}, Input: json.RawMessage(`"hi"`)}
+			out, err := ResponsesToAnthropicRequest(req)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, out.OutputConfig.Effort)
+			require.Equal(t, tc.raw, req.Reasoning.Effort)
+		})
+	}
+}

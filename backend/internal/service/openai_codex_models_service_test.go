@@ -4169,3 +4169,17 @@ func TestBuildCodexModelsManifestKimiK31Reasoning(t *testing.T) {
 		require.Equal(t, []string{"text"}, model.InputModalities)
 	}
 }
+
+func TestCodexReasoningUltraCatalog(t *testing.T) {
+	for _, model := range []string{"gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-5.4"} {
+		var efforts []string
+		for _, level := range configuredCodexGPTReasoningLevels(model) {
+			efforts = append(efforts, level.Effort)
+		}
+		if model == "gpt-5.4" {
+			require.NotContains(t, efforts, "ultra")
+		} else {
+			require.Contains(t, efforts, "ultra", model)
+		}
+	}
+}

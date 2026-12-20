@@ -201,6 +201,13 @@ func PrepareBedrockRequestBody(body []byte, modelID string, betaHeader string) (
 	return PrepareBedrockRequestBodyWithTokens(body, modelID, betaTokens, false)
 }
 
+// Only Opus 4.5 in the effort catalog lacks GA support on InvokeModel.
+// It caps at high and would need the effort beta, which Bedrock does not send.
+func bedrockSupportsGAOutputEffort(modelID string) bool {
+	levels := claude.EffortLevelsForModel(modelID)
+	return len(levels) > 0 && levels[len(levels)-1] == "max"
+}
+
 // PrepareBedrockRequestBodyWithTokens prepares a Bedrock request using pre-resolved beta tokens.
 // ccCompat 启用 CC 兼容模式时额外处理 thinking 类型转换和 tool_use.id 清理。
 func PrepareBedrockRequestBodyWithTokens(body []byte, modelID string, betaTokens []string, ccCompat bool) ([]byte, error) {
@@ -249,10 +256,12 @@ func PrepareBedrockRequestBodyWithTokens(body []byte, modelID string, betaTokens
 	// 参考 litellm: _convert_output_format_to_inline_schema()
 	body = convertOutputFormatToInlineSchema(body)
 
-	// InvokeModel accepts output_config.effort for Sonnet 5.5. Keep just that
-	// field; output_config.format has already been inlined above, and older
-	// models retain the existing output_config stripping behavior.
-	if claude.IsSonnet55(modelID) {
+	// Keep only GA effort. The format has already been inlined above.
+	if bedrockSupportsGAOutputEffort(modelID) {
+		body, err = normalizeNativeClaudeEffort(body, modelID)
+		if err != nil {
+			return nil, err
+		}
 		if effort := gjson.GetBytes(body, "output_config.effort"); effort.Exists() {
 			body, err = sjson.SetRawBytes(body, "output_config", []byte(`{"effort":`+effort.Raw+`}`))
 		} else {

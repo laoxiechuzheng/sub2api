@@ -3630,3 +3630,58 @@ func TestBuildKiroPayloadInlineSystemBetweenToolUseAndResultKeepsPairing(t *test
 	history := gjson.GetBytes(payload, "conversationState.history").Array()
 	require.Equal(t, "toolu_9", history[len(history)-1].Get("assistantResponseMessage.toolUses.0.toolUseId").String())
 }
+
+func TestKiroEffectiveReasoningEffort(t *testing.T) {
+	const wire = "additionalModelRequestFields.output_config.effort"
+	for _, tc := range []struct {
+		name, model, fields, want string
+	}{
+		{"alias default", "claude-opus-5-5-thinking", "", "high"},
+		{"alias low", "claude-opus-5-5-thinking", `"output_config":{"effort":"low"},`, "low"},
+		{"alias medium", "claude-opus-5-5-thinking", `"output_config":{"effort":"medium"},`, "medium"},
+		{"alias xhigh", "claude-opus-5-5-thinking", `"output_config":{"effort":"xhigh"},`, "xhigh"},
+		{"alias max", "claude-opus-5-5-thinking", `"output_config":{"effort":"max"},`, "max"},
+		{"mapped wire capacity", "claude-opus-4-6-thinking", `"reasoning":{"effort":"xhigh"},`, "max"},
+		{"precedence", "claude-opus-4-7", `"output_config":{"effort":"low"},"reasoning":{"effort":"high"},"reasoning_effort":"max",`, "low"},
+		{"flat effort", "claude-opus-4-7", `"reasoning_effort":"max",`, "max"},
+		{"minimal", "claude-opus-4-7", `"reasoning_effort":"minimal",`, "low"},
+		{"budget only", "claude-opus-4-7-thinking", `"thinking":{"type":"enabled","budget_tokens":10240},`, "medium"},
+		{"explicit over budget", "claude-opus-4-7", `"thinking":{"type":"enabled","budget_tokens":10240},"output_config":{"effort":"high"},`, "high"},
+		{"disable beats alias", "claude-opus-4-7-thinking", `"thinking":{"type":"disabled"},"output_config":{"effort":"max"},`, ""},
+		{"none beats alias", "claude-opus-4-7-thinking", `"reasoning_effort":"none",`, ""},
+		{"forced tool", "claude-opus-4-7-thinking", `"tool_choice":{"type":"any"},"output_config":{"effort":"medium"},`, ""},
+		{"GPT", "gpt-5.6-sol", `"reasoning_effort":"max",`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(`{"model":%q,%s"messages":[{"role":"user","content":"hi"}]}`, tc.model, tc.fields))
+			id := MapModel(tc.model)
+			headers := http.Header{"Anthropic-Beta": {"interleaved-thinking-2025-05-14"}}
+			got, err := BuildKiroPayloadWithContext(body, id, "", "AI_EDITOR", headers)
+			require.NoError(t, err)
+			effort := EffectiveReasoningEffort(body, id, headers)
+			if tc.want == "" {
+				require.Nil(t, effort)
+				require.False(t, gjson.GetBytes(got.Payload, "additionalModelRequestFields").Exists())
+				require.NotContains(t, string(got.Payload), "thinking_mode")
+				return
+			}
+			require.NotNil(t, effort)
+			require.Equal(t, tc.want, *effort)
+			require.Equal(t, tc.want, gjson.GetBytes(got.Payload, wire).String())
+		})
+	}
+}
+
+func TestKiroEffectiveReasoningEffortLegacy(t *testing.T) {
+	for _, tc := range []struct{ effort, want, budget string }{
+		{"minimal", "low", "4000"}, {"low", "low", "4000"}, {"medium", "medium", "10240"},
+		{"high", "high", "20000"}, {"xhigh", "xhigh", "24576"}, {"max", "max", "32768"},
+	} {
+		body := []byte(fmt.Sprintf(`{"model":"claude-sonnet-4-5-thinking","output_config":{"effort":%q},"messages":[{"role":"user","content":"hi"}]}`, tc.effort))
+		got, err := BuildKiroPayloadWithContext(body, "claude-sonnet-4.5", "", "AI_EDITOR", nil)
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(got.Payload, "additionalModelRequestFields").Exists())
+		require.Contains(t, gjson.GetBytes(got.Payload, "conversationState.history.0.userInputMessage.content").String(), "<max_thinking_length>"+tc.budget+"</max_thinking_length>")
+		require.Equal(t, &tc.want, EffectiveReasoningEffort(body, "claude-sonnet-4.5", nil))
+	}
+}

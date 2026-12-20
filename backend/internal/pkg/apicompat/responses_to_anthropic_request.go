@@ -1,19 +1,45 @@
 package apicompat
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/tidwall/gjson"
 )
+
+// Keep the original request intact for requested-effort logging and retries.
+func activeResponsesEffort(req *ResponsesRequest) string {
+	var effort string
+	if req.Reasoning != nil {
+		effort = strings.TrimSpace(req.Reasoning.Effort)
+		if normalized := openai.CanonicalEffort(effort); normalized != "" {
+			effort = normalized
+		}
+	}
+	if bytes.Contains(req.Input, []byte("configuration_update")) || bytes.Contains(req.Input, []byte(`\u`)) {
+		gjson.ParseBytes(req.Input).ForEach(func(_, item gjson.Result) bool {
+			if item.Get("type").Str == "configuration_update" {
+				if next := openai.CanonicalEffort(item.Get("reasoning.effort").Str); next != "" {
+					effort = next
+				}
+			}
+			return true
+		})
+	}
+	return effort
+}
 
 // ResponsesToAnthropicRequest converts a Responses API request into an
 // Anthropic Messages request. This is the reverse of AnthropicToResponses and
 // enables Anthropic platform groups to accept OpenAI Responses API requests
 // by converting them to the native /v1/messages format before forwarding upstream.
 func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
+	rawEffort := activeResponsesEffort(req)
 	isOpus55 := claude.IsOpus55(req.Model)
 	isSonnet55 := claude.IsSonnet55(req.Model)
 	isHaiku55 := claude.IsHaiku55(req.Model)
@@ -102,8 +128,8 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 				return nil, fmt.Errorf("%s does not allow temperature and top_p together; omit both", req.Model)
 			}
 		}
-		if req.Reasoning != nil && req.Reasoning.Effort != "" {
-			effort = req.Reasoning.Effort
+		if rawEffort != "" {
+			effort = rawEffort
 		}
 		if isSonnet55 && effort == "none" {
 			// OpenAI's no-reasoning request maps to Sonnet 5.5's lowest
@@ -137,11 +163,14 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	}
 
 	// reasoning.effort → output_config.effort + thinking
-	if req.Reasoning != nil && req.Reasoning.Effort != "" {
-		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
+	if rawEffort != "" {
+		if rawEffort == "none" {
+			out.Thinking = &AnthropicThinking{Type: "disabled"}
+			return out, nil
+		}
+		effort := mapResponsesEffortToAnthropic(req.Model, rawEffort, req.ClaudeEffortCeiling)
 		out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
-		// Enable thinking for non-low efforts
-		if effort != "low" {
+		if effort != "low" && effort != "minimal" {
 			out.Thinking = &AnthropicThinking{
 				Type:         "enabled",
 				BudgetTokens: defaultThinkingBudget(effort),
@@ -183,6 +212,8 @@ func defaultThinkingBudget(effort string) int {
 		return 4096
 	case "high":
 		return 10240
+	case "xhigh":
+		return 24576
 	case "max":
 		return 32768
 	default:
@@ -190,18 +221,27 @@ func defaultThinkingBudget(effort string) int {
 	}
 }
 
-// mapResponsesEffortToAnthropic converts OpenAI Responses reasoning effort to
-// Anthropic effort levels. Reverse of mapAnthropicEffortToResponses.
-//
-//	low    → low
-//	medium → medium
-//	high   → high
-//	xhigh  → max
-func mapResponsesEffortToAnthropic(effort string) string {
-	if effort == "xhigh" {
-		return "max"
+// Preserve explicit levels for other providers that use Anthropic as an
+// intermediate format. Only older Claude models need the legacy mapping.
+func mapResponsesEffortToAnthropic(model, effort, ceiling string) string {
+	if clamped, known := claude.ClampEffortWithCeiling(model, effort, ceiling); known {
+		return clamped
 	}
-	return effort // low→low, medium→medium, high→high, unknown→passthrough
+	id := strings.ToLower(strings.TrimSpace(model))
+	id = id[strings.LastIndexByte(id, '/')+1:]
+	switch region, name, _ := strings.Cut(id, "."); region {
+	case "us", "eu", "apac", "jp", "au", "us-gov", "global":
+		id = name
+	}
+	if strings.HasPrefix(strings.TrimPrefix(id, "anthropic."), "claude-") {
+		switch effort {
+		case "minimal":
+			return "low"
+		case "xhigh":
+			return "max"
+		}
+	}
+	return effort
 }
 
 // convertResponsesInputToAnthropic extracts system prompt and messages from
@@ -239,6 +279,8 @@ func convertResponsesInputToAnthropicWithCompat(instructions string, inputRaw js
 
 	for _, item := range items {
 		switch {
+		case item.Type == "configuration_update":
+			continue
 		case item.Role == "system" || item.Role == "developer":
 			text := extractTextFromContent(item.Content)
 			if text != "" {

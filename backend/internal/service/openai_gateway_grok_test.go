@@ -3867,3 +3867,28 @@ func TestBuildGrokSchedulerExtraUpdates_NilWhenNoQuotaWindows(t *testing.T) {
 	require.Nil(t, buildGrokSchedulerExtraUpdates(&xai.QuotaSnapshot{}))
 	require.Nil(t, buildGrokSchedulerExtraUpdates(nil))
 }
+
+func TestGrokReasoningMaximum(t *testing.T) {
+	for _, model := range []string{"grok-4.6", "grok-4.6-latest", "grok-4.7", "grok-4.7-latest", "grok-4.3", "grok-4.5"} {
+		for _, raw := range []string{"max", "ultra", "minimal", "medium"} {
+			t.Run(model+"/"+raw, func(t *testing.T) {
+				want := "xhigh"
+				if model == "grok-4.3" || model == "grok-4.5" {
+					want = "high"
+				}
+				switch raw {
+				case "minimal":
+					want = "low"
+				case "medium":
+					want = "medium"
+				}
+				resp, err := patchGrokResponsesBody([]byte(`{"input":"hi","reasoning":{"effort":"`+raw+`"}}`), model)
+				require.NoError(t, err)
+				require.Equal(t, want, gjson.GetBytes(resp, "reasoning.effort").String())
+				chat, err := normalizeGrokChatReasoningEffort([]byte(`{"reasoning_effort":"`+raw+`"}`), model)
+				require.NoError(t, err)
+				require.Equal(t, want, gjson.GetBytes(chat, "reasoning_effort").String())
+			})
+		}
+	}
+}

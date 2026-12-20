@@ -263,7 +263,7 @@ export function getBrowserTimeZone(): string {
 /**
  * 格式化 OpenAI reasoning effort（用于使用记录展示）
  * @param effort 原始 effort（如 "low" / "medium" / "high" / "xhigh"）
- * @returns 格式化后的字符串（Low / Medium / High / Xhigh），无值返回 "-"
+ * @returns 格式化后的字符串（None / Minimal / Low / Medium / High / XHigh / Max），无值返回 "-"
  */
 function normalizeReasoningEffortKey(effort: string | null | undefined): string {
   return (effort ?? '').toString().trim().toLowerCase().replace(/[-_\s]/g, '')
@@ -287,8 +287,9 @@ export function formatReasoningEffort(effort: string | null | undefined): string
     case 'max':
       return 'Max'
     case 'none':
+      return 'None'
     case 'minimal':
-      return '-'
+      return 'Minimal'
     default:
       // best-effort: Title-case first letter
       return raw.length > 1 ? raw[0].toUpperCase() + raw.slice(1) : raw.toUpperCase()

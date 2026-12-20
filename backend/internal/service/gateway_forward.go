@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"github.com/gin-gonic/gin"
 )
@@ -143,6 +144,74 @@ func rejectGeminiAccountOnAnthropicChain(account *Account) error {
 	return nil
 }
 
+// normalizeNativeClaudeEffort follows validation of the original request.
+// Leave other vendors' Anthropic-compatible requests untouched.
+func normalizeNativeClaudeEffort(body []byte, model string) ([]byte, error) {
+	return normalizeNativeClaudeEffortWithCeiling(body, model, "")
+}
+
+func normalizeNativeClaudeEffortWithCeiling(body []byte, model, ceiling string) ([]byte, error) {
+	raw := gjson.GetBytes(body, "output_config.effort")
+	if raw.Type != gjson.String {
+		return body, nil
+	}
+	effort := strings.ToLower(strings.TrimSpace(raw.String()))
+	if effort == "none" {
+		if len(claude.EffortLevelsForModel(model)) == 0 {
+			return body, nil
+		}
+		if claude.IsOpus55(model) || claude.IsFable52(model) || claude.IsMythos52(model) {
+			return nil, fmt.Errorf("%s requires adaptive thinking and does not support effort none", model)
+		}
+		thinking := `{"type":"disabled"}`
+		if claude.IsSonnet55(model) {
+			thinking = `{"type":"between_tools"}`
+		}
+		updated, err := sjson.SetRawBytes(body, "thinking", []byte(thinking))
+		if err != nil {
+			return nil, err
+		}
+		if claude.IsSonnet55(model) || claude.IsHaiku55(model) {
+			return sjson.SetBytes(updated, "output_config.effort", "low")
+		}
+		if len(gjson.GetBytes(updated, "output_config").Map()) == 1 {
+			return sjson.DeleteBytes(updated, "output_config")
+		}
+		return sjson.DeleteBytes(updated, "output_config.effort")
+	}
+	if effort == "minimal" && isClaude55SignedThinkingModel(model) {
+		return nil, fmt.Errorf("%s does not support effort minimal", model)
+	}
+	clamped, ok := claude.ClampEffortWithCeiling(model, effort, ceiling)
+	if !ok || clamped == raw.String() {
+		return body, nil
+	}
+	updated, err := sjson.SetBytes(body, "output_config.effort", clamped)
+	if err != nil {
+		return nil, err
+	}
+	// An alias such as ultra may now be max, invalid with between_tools or disabled.
+	if err := validateClaude55Request(updated, model); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func nativeAnthropicWireEffort(body []byte) *string {
+	raw := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String()))
+	if raw == "minimal" || raw == "none" {
+		return &raw
+	}
+	if effort := NormalizeClaudeOutputEffort(raw); effort != nil {
+		return effort
+	}
+	if gjson.GetBytes(body, "thinking.type").String() == "disabled" {
+		none := "none"
+		return &none
+	}
+	return nil
+}
+
 func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (result *ForwardResult, err error) {
 	startTime := time.Now()
 	if parsed == nil {
@@ -158,7 +227,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			if resolved, ok := ResolveBedrockModelID(account, validationModel); ok {
 				validationModel = resolved
 			}
-		} else if account.Type == AccountTypeAPIKey {
+		} else if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 			validationModel = account.GetMappedModel(validationModel)
 		}
 	}
@@ -166,6 +235,16 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
 			return nil, err
+		}
+		normalized, err := normalizeNativeClaudeEffortWithCeiling(parsed.Body.Bytes(), validationModel, claudeEffortCeiling(ctx, parsed))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			return nil, err
+		}
+		if !bytes.Equal(normalized, parsed.Body.Bytes()) {
+			if err := parsed.ReplaceBody(normalized); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// Anthropic Fast is requested with speed=fast rather than OpenAI's
@@ -918,6 +997,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// 流中断（缺失 terminal 事件、读错误、数据间隔超时等）时保留已观测到的
 			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
 			if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+				partial.ReasoningEffort = nativeAnthropicWireEffort(lastWireBody)
 				return partial, err
 			}
 			return nil, err
@@ -937,6 +1017,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
 		Model:                         originalModel, // 使用原始模型用于计费和日志
+		ReasoningEffort:               nativeAnthropicWireEffort(lastWireBody),
 		UpstreamModel:                 mappedModel,
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),

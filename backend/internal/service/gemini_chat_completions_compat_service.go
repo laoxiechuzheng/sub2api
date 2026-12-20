@@ -69,9 +69,10 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 	}
 
 	return s.forwardClaudeBodyAsOpenAI(ctx, c, account, claudeBody, originalModel, clientStream, startTime, geminiOpenAIForwardOptions{
-		protocol:       geminiOpenAIProtocolChatCompletions,
-		responseFormat: ccReq.ResponseFormat,
-		includeUsage:   includeUsage,
+		protocol:        geminiOpenAIProtocolChatCompletions,
+		requestedEffort: geminiRequestedEffort(ctx, body),
+		responseFormat:  ccReq.ResponseFormat,
+		includeUsage:    includeUsage,
 	})
 }
 
@@ -219,7 +220,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		c.Header("x-request-id", requestID)
 	}
 
-	reasoningEffort := extractGeminiReasoningEffortFromBody(geminiReq)
+	reasoningEffort := forwardedGeminiEffort(mappedModel, geminiReq)
 
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
@@ -317,20 +318,21 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	}
 
 	return &ForwardResult{
-		RequestID:        requestID,
-		UpstreamHeaders:  resp.Header,
-		Usage:            *usage,
-		Model:            originalModel,
-		UpstreamModel:    mappedModel,
-		Stream:           clientStream,
-		Duration:         time.Since(startTime),
-		FirstTokenMs:     firstTokenMs,
-		ReasoningEffort:  reasoningEffort,
-		ImageEndpoint:    imageCount > 0,
-		ImageCount:       imageCount,
-		ImageSize:        imageSize,
-		ImageInputSize:   imageInputSize,
-		ClientDisconnect: clientDisconnect,
+		RequestID:                requestID,
+		UpstreamHeaders:          resp.Header,
+		Usage:                    *usage,
+		Model:                    originalModel,
+		UpstreamModel:            mappedModel,
+		Stream:                   clientStream,
+		Duration:                 time.Since(startTime),
+		FirstTokenMs:             firstTokenMs,
+		ReasoningEffort:          reasoningEffort,
+		RequestedReasoningEffort: opts.requestedEffort,
+		ImageEndpoint:            imageCount > 0,
+		ImageCount:               imageCount,
+		ImageSize:                imageSize,
+		ImageInputSize:           imageInputSize,
+		ClientDisconnect:         clientDisconnect,
 
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
 	}, nil

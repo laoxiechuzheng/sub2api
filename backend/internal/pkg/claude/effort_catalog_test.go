@@ -76,3 +76,38 @@ func TestIsHaiku55(t *testing.T) {
 		require.False(t, IsHaiku55(model), model)
 	}
 }
+
+func TestClampEffortForModel(t *testing.T) {
+	for _, tc := range []struct{ model, raw, want string }{
+		{"us.anthropic.claude-opus-4-5-20251101-v1:0", "max", "high"},
+		{"claude-opus-4-5@20251101", "max", "high"},
+		{"claude-opus-4-5", "X-HIGH", "high"},
+		{"claude-sonnet-4-6-thinking", "extrahigh", "max"},
+		{"claude-mythos-preview", "xhigh", "max"},
+		{"claude-opus-4-7", " XHIGH ", "xhigh"},
+		{"claude-opus-5", "ultra", "max"},
+		{"claude-haiku-5-5", "minimal", "low"},
+		{"claude-opus-5", "none", ""},
+		{"claude-opus-5", "unknown", ""},
+		{"gemini-4-carbon", "max", ""},
+	} {
+		got, ok := ClampEffortForModel(tc.model, tc.raw)
+		require.Equal(t, tc.want, got, tc.model)
+		require.Equal(t, tc.want != "", ok, tc.model)
+	}
+}
+
+func TestR1ClaudeDottedModel(t *testing.T) {
+	for _, pair := range [][2]string{{"opus-4.5", "opus-4-5"}, {"sonnet-4.6", "sonnet-4-6"}, {"opus-4.6", "opus-4-6"}, {"opus-4.7", "opus-4-7"}, {"opus-4.8", "opus-4-8"}, {"opus-5.5", "opus-5-5"}, {"fable-5.2", "fable-5-2"}, {"mythos-5.2", "mythos-5-2"}} {
+		for _, prefix := range []string{"", "anthropic/", "us.anthropic."} {
+			for _, effort := range []string{"minimal", "low", "medium", "high", "xhigh", "max"} {
+				want, known := ClampEffortForModel("claude-"+pair[1], effort)
+				require.True(t, known)
+				got, ok := ClampEffortForModel(prefix+"claude-"+pair[0], effort)
+				require.True(t, ok, pair[0])
+				require.Equal(t, want, got)
+			}
+		}
+	}
+	require.Nil(t, EffortLevelsForModel("thirdparty-opus-4.7"))
+}

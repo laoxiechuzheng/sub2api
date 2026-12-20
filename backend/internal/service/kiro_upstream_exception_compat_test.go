@@ -42,6 +42,11 @@ func forwardKiroCompatWithUpstreamFrames(t *testing.T, endpoint string, stream b
 		t.Fatalf("unknown endpoint %q", endpoint)
 	}
 
+	return forwardKiroTestRequest(t, path, reqBody, frames...)
+}
+
+func forwardKiroTestRequest(t *testing.T, path, reqBody string, frames ...[]byte) (*ForwardResult, error, *httptest.ResponseRecorder, *stubKiroCooldownStore, *queuedHTTPUpstream) {
+	t.Helper()
 	upstreamBody := bytes.NewBuffer(nil)
 	for _, f := range frames {
 		_, _ = upstreamBody.Write(f)
@@ -75,7 +80,14 @@ func forwardKiroCompatWithUpstreamFrames(t *testing.T, endpoint string, stream b
 	parsed := &ParsedRequest{Group: kiroCacheGroup(1)}
 	var result *ForwardResult
 	var err error
-	if endpoint == "chat_completions" {
+	if path == "/v1/messages" {
+		parsed, parseErr := ParseGatewayRequest(NewRequestBodyRef([]byte(reqBody)), PlatformAnthropic)
+		require.NoError(t, parseErr)
+		result, err = svc.Forward(context.Background(), c, account, parsed)
+		if result != nil && result.ReasoningEffort == nil {
+			require.Empty(t, parsed.OutputEffort, "handler must not restore stripped effort")
+		}
+	} else if path == "/v1/chat/completions" {
 		result, err = svc.ForwardAsChatCompletions(context.Background(), c, account, []byte(reqBody), parsed)
 	} else {
 		result, err = svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), parsed)
@@ -255,5 +267,45 @@ func TestKiroCompatStreamExceptionAfterOutputRecordsPartialUsage(t *testing.T) {
 			require.InDelta(t, 0.2, result.Usage.KiroCredits, 1e-9)
 			require.Contains(t, rec.Body.String(), "partial")
 		})
+	}
+}
+
+func TestKiroEffectiveReasoningEffortForwarding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		path, model, payload, want string
+	}{
+		{"/v1/responses", "claude-opus-4-7", `"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"medium"}}],"reasoning":{"effort":"high"}`, "medium"},
+		{"/v1/responses", "claude-opus-5-5-thinking", `"input":"hi"`, "high"},
+		{"/v1/chat/completions", "claude-opus-5-5-thinking", `"messages":[{"role":"user","content":"hi"}]`, "high"},
+		{"/v1/responses", "claude-opus-5-5-thinking", `"reasoning":{"effort":"low"},"input":"hi"`, "low"},
+		{"/v1/messages", "claude-opus-5-5-thinking", `"output_config":{"effort":"medium"},"messages":[{"role":"user","content":"hi"}]`, "medium"},
+		{"/v1/messages", "claude-opus-4-6", `"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]`, "max"},
+		{"/v1/messages", "gpt-5.6-sol", `"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]`, ""},
+		{"/v1/chat/completions", "claude-opus-4-7", `"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]`, "high"},
+		{"/v1/responses", "claude-opus-4-7", `"reasoning":{"effort":"high"},"input":"hi"`, "high"},
+		{"/v1/responses", "claude-opus-4-6", `"reasoning":{"effort":"xhigh"},"input":"hi"`, "max"},
+		{"/v1/responses", "gpt-5.6-sol", `"reasoning":{"effort":"max"},"input":"hi"`, ""},
+	} {
+		for _, stream := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/%s/stream=%v", tc.path, tc.model, stream), func(t *testing.T) {
+				body := fmt.Sprintf(`{"model":%q,"stream":%t,%s}`, tc.model, stream, tc.payload)
+				result, err, _, _, upstream := forwardKiroTestRequest(t, tc.path, body,
+					buildKiroEventStreamFrame(t, "assistantResponseEvent", map[string]any{"assistantResponseEvent": map[string]any{"content": "hello"}}),
+					buildKiroEventStreamFrame(t, "messageMetadataEvent", map[string]any{"messageMetadataEvent": map[string]any{"tokenUsage": map[string]any{"uncachedInputTokens": 7, "outputTokens": 3}}}))
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Len(t, upstream.requests, 1)
+				wire, err := io.ReadAll(upstream.requests[0].Body)
+				require.NoError(t, err)
+				if tc.want == "" {
+					require.Nil(t, result.ReasoningEffort)
+					require.False(t, gjson.GetBytes(wire, "additionalModelRequestFields").Exists())
+					return
+				}
+				require.Equal(t, &tc.want, result.ReasoningEffort)
+				require.Equal(t, tc.want, gjson.GetBytes(wire, "additionalModelRequestFields.output_config.effort").String())
+			})
+		}
 	}
 }
