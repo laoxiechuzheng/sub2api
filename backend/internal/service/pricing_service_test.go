@@ -477,7 +477,7 @@ func TestPricingService_MergesFallbackOnlyModels(t *testing.T) {
 
 	svc := &PricingService{cfg: &config.Config{}}
 	svc.cfg.Pricing.FallbackFile = fallbackFile
-	remoteData, err := svc.parsePricingData([]byte(`{
+	merged, _, err := svc.buildPricingData([]byte(`{
 		"remote-model": {
 			"input_cost_per_token": 0.000002,
 			"litellm_provider": "test",
@@ -486,7 +486,6 @@ func TestPricingService_MergesFallbackOnlyModels(t *testing.T) {
 	}`))
 	require.NoError(t, err)
 
-	merged := svc.mergeFallbackPricingData(remoteData)
 	require.InDelta(t, 0.000002, merged["remote-model"].InputCostPerToken, 1e-12)
 	require.NotNil(t, merged["gemini-3.1-flash-lite-image"])
 	require.InDelta(t, 0.034, merged["gemini-3.1-flash-lite-image"].OutputCostPerImage, 1e-12)
@@ -1483,4 +1482,381 @@ func TestKimiK31RemotePricingOverridesBundledDefaults(t *testing.T) {
 			require.InDelta(t, 19e-6, data[model].OutputCostPerToken, 1e-12)
 		})
 	}
+}
+
+func TestPricingAliasCatalogAndBilling(t *testing.T) {
+	aliases := map[string]string{
+		"gemini-4-helium":       "gemini-helium",
+		"claude-opus-latest":    "claude-opus-5-5",
+		"claude-sonnet-latest":  "claude-sonnet-5-5",
+		"claude-haiku-latest":   "claude-haiku-5-5",
+		"claude-fable-latest":   "claude-fable-5-2",
+		"deepseek-flash-latest": "deepseek-flash",
+		"deepseek-pro-latest":   "deepseek-v4-pro",
+		"glm-flash-latest":      "glm-5.3-flash",
+		"glm-latest":            "glm-5.3",
+		"gpt-astra-latest":      "gpt-6.3-astra",
+		"gpt-sol-latest":        "gpt-6.2-sol",
+		"gpt-terra-latest":      "gpt-6.1-terra",
+		"gpt-luna-latest":       "gpt-6-luna",
+		"gpt-mini-latest":       "gpt-5.4-mini",
+		"grok-latest":           "grok-4.7",
+		"kimi-latest":           "kimi-k3",
+		"minimax-latest":        "minimax-m3",
+	}
+	require.Len(t, aliases, 17)
+	raw := make(map[string]any)
+	for alias, target := range aliases {
+		raw[alias] = map[string]string{"alias_of": target}
+		raw[target] = map[string]any{"input_cost_per_token": float64(len(raw)) * 1e-6, "output_cost_per_token": 8e-6, "cache_read_input_token_cost": 2e-7}
+	}
+	raw["gemini-helium"] = json.RawMessage(`{
+		"input_cost_per_token":1.5e-6,"output_cost_per_token":7.5e-6,
+		"cache_read_input_token_cost":7.5e-8,"supports_prompt_caching":true,
+		"litellm_provider":"gemini","mode":"chat",
+		"input_cost_per_token_above_200k_tokens":3e-6,
+		"output_cost_per_token_above_200k_tokens":15e-6
+	}`)
+	body, err := json.Marshal(raw)
+	require.NoError(t, err)
+	svc := &PricingService{}
+	svc.pricingData, _, err = svc.buildPricingData(body)
+	require.NoError(t, err)
+	billing := NewBillingService(&config.Config{}, svc)
+	resolver := NewModelPricingResolver(nil, billing)
+	for alias, target := range aliases {
+		t.Run(alias, func(t *testing.T) {
+			card := svc.pricingData[alias]
+			require.NotNil(t, card)
+			require.NotSame(t, svc.pricingData[target], card)
+			require.Same(t, card, svc.GetModelPricing(alias))
+			require.Same(t, card, svc.GetIdentifiedModelPricing(alias))
+			require.Equal(t, svc.pricingData[target].InputCostPerToken, card.InputCostPerToken)
+			require.Equal(t, svc.pricingData[target].OutputCostPerToken, card.OutputCostPerToken)
+			require.Equal(t, svc.pricingData[target].CacheReadInputTokenCost, card.CacheReadInputTokenCost)
+			for _, r := range []*ModelPricingResolver{nil, resolver} {
+				in := CostInput{Ctx: t.Context(), Model: target, Resolver: r, RateMultiplier: 1,
+					PricingAt: time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC),
+					Tokens:    UsageTokens{InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 300}}
+				want, err := billing.CalculateCostUnified(in)
+				require.NoError(t, err)
+				in.Model = alias
+				got, err := billing.CalculateCostUnified(in)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				require.Positive(t, got.CacheReadCost)
+				if alias == "gemini-4-helium" {
+					require.True(t, card.SupportsPromptCaching)
+					require.Equal(t, 200000, card.LongContextInputTokenThreshold)
+					require.InDelta(t, 1000*1.5e-6+200*7.5e-6+300*7.5e-8, got.TotalCost, 1e-12)
+					in.Tokens.InputTokens = 200001
+					long, err := billing.CalculateCostUnified(in)
+					require.NoError(t, err)
+					require.True(t, long.LongContextBillingApplied)
+					require.InDelta(t, 200001*3e-6+200*15e-6+300*1.5e-7, long.TotalCost, 1e-12)
+				}
+			}
+		})
+	}
+}
+
+func TestPricingAliasGuardrails(t *testing.T) {
+	sink, restore := captureStructuredLog(t)
+	defer restore()
+	data, err := (&PricingService{}).parsePricingData([]byte(`{
+		"":{"input_cost_per_token":9},"base":{"input_cost_per_token":1},
+		"BASE":{"input_cost_per_token":2},"Mixed":{"input_cost_per_token":3},
+		"ambiguous":{"alias_of":"bASe"},"exact":{"alias_of":" BASE "},"fold":{"alias_of":" mIXED\t"},
+		"self":{"alias_of":"self"},"a":{"alias_of":"b"},"b":{"alias_of":"a"},
+		"missing":{"alias_of":"absent","input_cost_per_token":1},
+		"empty":{"alias_of":" "},"invalid":{"alias_of":123,"output_cost_per_token":2},
+		"sample_spec":{"input_cost_per_token":9},"doc":{"alias_of":"sample_spec"},
+		"h9":{"alias_of":"h8"},"h8":{"alias_of":"h7"},"h7":{"alias_of":"h6"},
+		"h6":{"alias_of":"h5"},"h5":{"alias_of":"h4"},"h4":{"alias_of":"h3"},
+		"h3":{"alias_of":"h2"},"h2":{"alias_of":"h1"},"h1":{"alias_of":"base"},
+		"image":{"output_cost_per_image":0.01},"img":{"alias_of":"image"}
+	}`))
+	require.NoError(t, err)
+	for _, name := range []string{"self", "a", "b", "missing", "empty", "invalid", "doc", "h9", "ambiguous"} {
+		require.NotContains(t, data, name)
+		require.True(t, sink.ContainsMessageAtLevel(`alias "`+name+`"`, "warn"), name)
+	}
+	require.True(t, sink.ContainsMessageAtLevel(`ambiguous target "bASe"`, "warn"))
+	for name, price := range map[string]float64{"exact": 2, "fold": 3, "h8": 1} {
+		require.NotNil(t, data[name])
+		require.Equal(t, price, data[name].InputCostPerToken)
+	}
+	require.NotNil(t, data["img"])
+	require.True(t, data["img"].TokenPricingAbsent)
+}
+
+func TestPricingAliasLayering(t *testing.T) {
+	sink, restore := captureStructuredLog(t)
+	defer restore()
+	svc := newPricingServiceWithOverride(t, `{
+		"base":{"input_cost_per_token":4,"cache_read_input_token_cost":0.5},
+		"part":{"output_cost_per_token":0},"switch":{"alias_of":"other"},
+		"detach":{"alias_of":null,"input_cost_per_token":7},
+		"custom":{"alias_of":"remote"},"custom-fallback":{"alias_of":"base"},
+		"clear":{"cache_read_input_token_cost":null},
+		"typo":{"alias_of":"absent"}
+	}`)
+	svc.cfg.Pricing.FallbackFile = filepath.Join(t.TempDir(), "fallback.json")
+	require.NoError(t, os.WriteFile(svc.cfg.Pricing.FallbackFile, []byte(`{
+		"base":{"input_cost_per_token":1,"output_cost_per_token":8,"input_cost_per_token_above_200k_tokens":12,
+			"output_cost_per_token_above_200k_tokens":16,"supports_prompt_caching":true},
+		"other":{"input_cost_per_token":99},"reverse":{"alias_of":"remote"}
+	}`), 0600))
+	data, _, err := svc.buildPricingData([]byte(`{
+		"remote":{"alias_of":"base"},"other":{"input_cost_per_token":5},
+		"part":{"alias_of":"remote","supports_prompt_caching":false},
+		"inline":{"alias_of":"base","input_cost_per_token":6},
+		"switch":{"alias_of":"base"},"detach":{"alias_of":"base"},"clear":{"alias_of":"base"}
+	}`))
+	require.NoError(t, err)
+	for _, name := range []string{"remote", "custom", "custom-fallback", "reverse", "part", "inline", "switch", "detach", "clear"} {
+		require.NotNil(t, data[name], name)
+		require.NotSame(t, data["base"], data[name])
+	}
+	for _, name := range []string{"remote", "custom", "custom-fallback", "reverse"} {
+		require.Equal(t, 4.0, data[name].InputCostPerToken)
+		require.Equal(t, 8.0, data[name].OutputCostPerToken)
+		require.Equal(t, 3.0, data[name].LongContextInputCostMultiplier)
+		require.Equal(t, tokenPriceOverrides{input: true, cacheRead: true}, data[name].priceOverrides)
+	}
+	require.Zero(t, data["part"].OutputCostPerToken)
+	require.False(t, data["part"].SupportsPromptCaching)
+	require.Equal(t, tokenPriceOverrides{input: true, output: true, cacheRead: true}, data["part"].priceOverrides)
+	require.Equal(t, 2.0, data["inline"].LongContextInputCostMultiplier)
+	require.Equal(t, tokenPriceOverrides{cacheRead: true}, data["inline"].priceOverrides)
+	require.Equal(t, 5.0, data["switch"].InputCostPerToken)
+	require.Equal(t, 7.0, data["detach"].InputCostPerToken)
+	require.Zero(t, data["detach"].OutputCostPerToken)
+	require.Zero(t, data["clear"].CacheReadInputTokenCost)
+	require.False(t, data["clear"].priceOverrides.cacheRead)
+	data["part"].InputCostPerToken = 99
+	require.Equal(t, 4.0, data["base"].InputCostPerToken)
+	require.True(t, data["base"].SupportsPromptCaching)
+	require.True(t, sink.ContainsMessageAtLevel("override had no effect for 1 model(s): typo", "warn"))
+}
+
+func TestPricingAliasRemoteOnlyAndWarnings(t *testing.T) {
+	sink, restore := captureStructuredLog(t)
+	defer restore()
+	svc := newPricingServiceWithOverride(t, `{"target":{"input_cost_per_token":1,"input_cost_per_token_above_200k_tokens":2,"cache_read_input_token_cost_above_200k_tokens":1}}`)
+	data, _, err := svc.buildPricingData([]byte(`{"remote":{"alias_of":"target"},"child":{"alias_of":"remote","mode":"chat"}}`))
+	require.NoError(t, err)
+	require.Len(t, data, 3)
+	require.True(t, sink.ContainsMessageAtLevel("target(input x2.00", "warn"))
+	require.True(t, sink.ContainsMessageAtLevel("target(cache_read", "warn"))
+	require.False(t, sink.ContainsMessage("remote("))
+	require.False(t, sink.ContainsMessage("child("))
+	require.False(t, sink.ContainsMessage("override had no effect"))
+	_, _, err = svc.buildPricingData([]byte(`{}`))
+	require.Error(t, err, "an unrelated override must not rescue an empty remote catalog")
+}
+
+func TestPricingAliasDeepSeekPolicyUsesTerminalModel(t *testing.T) {
+	svc := newPricingServiceWithOverride(t, `{
+		"deepseek-v4-pro":{"input_cost_per_token":1e-6},
+		"custom":{"alias_of":"deepseek-pro-latest","cache_read_input_token_cost":5e-8}
+	}`)
+	var err error
+	svc.pricingData, _, err = svc.buildPricingData([]byte(`{
+		"deepseek-v4-pro":{"input_cost_per_token":1,"output_cost_per_token":2},
+		"deepseek-pro-latest":{"alias_of":"deepseek-v4-pro"}
+	}`))
+	require.NoError(t, err)
+	billing := NewBillingService(&config.Config{}, svc)
+	in := CostInput{Ctx: t.Context(), Resolver: NewModelPricingResolver(nil, billing), Model: "custom", RateMultiplier: 1,
+		PricingAt: time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC), Tokens: UsageTokens{InputTokens: 10, OutputTokens: 20, CacheReadTokens: 30}}
+	got, err := billing.CalculateCostUnified(in)
+	require.NoError(t, err)
+	require.InDelta(t, 10*1e-6, got.InputCost, 1e-12)
+	require.InDelta(t, 20*deepseekProOffPeakOutputPrice*2, got.OutputCost, 1e-12)
+	require.InDelta(t, 30*5e-8, got.CacheReadCost, 1e-12)
+}
+
+func TestPricingAliasFallbackAfterPrimaryFailure(t *testing.T) {
+	svc := &PricingService{cfg: &config.Config{}}
+	svc.cfg.Pricing.FallbackFile = filepath.Join(t.TempDir(), "fallback.json")
+	require.NoError(t, os.WriteFile(svc.cfg.Pricing.FallbackFile, []byte(`{
+		"zeta":{"input_cost_per_token":2,"output_cost_per_token":8}
+	}`), 0600))
+	for _, broken := range []string{`"gone"`, `""`, `123`, `"zeta"`} {
+		data, _, err := svc.buildPricingData([]byte(`{
+			"ok":{"input_cost_per_token":1},"zeta":{"alias_of":` + broken + `},"child":{"alias_of":"zeta"}
+		}`))
+		require.NoError(t, err)
+		for _, key := range []string{"zeta", "child"} {
+			require.NotNil(t, data[key], key)
+			require.Equal(t, 2.0, data[key].InputCostPerToken)
+			require.Equal(t, 8.0, data[key].OutputCostPerToken)
+		}
+		require.NotSame(t, data["child"], data["zeta"])
+		_, _, err = svc.buildPricingData([]byte(`{"zeta":{"alias_of":` + broken + `}}`))
+		require.ErrorContains(t, err, "no valid pricing entries found")
+	}
+	data, _, err := svc.buildPricingData([]byte(`{
+		"ok":{"input_cost_per_token":1},"zeta":{"alias_of":"ok"},"child":{"alias_of":"zeta"}
+	}`))
+	require.NoError(t, err)
+	require.NotNil(t, data["zeta"])
+	require.NotNil(t, data["child"])
+	require.Equal(t, 1.0, data["zeta"].InputCostPerToken)
+	require.Equal(t, 1.0, data["child"].InputCostPerToken)
+
+	data, _, err = svc.buildPricingData([]byte(`{
+		"ok":{"input_cost_per_token":1},"zeta":{"alias_of":"ok","input_cost_per_token":null}
+	}`))
+	require.NoError(t, err)
+	require.NotNil(t, data["zeta"])
+	require.Equal(t, 8.0, data["zeta"].OutputCostPerToken, "an alias with no remaining price must fall back")
+}
+
+func TestPricingAliasFallbackKeepsCompleteCard(t *testing.T) {
+	svc := newPricingServiceWithOverride(t, `{
+		"zeta":{"input_cost_per_token":4},"missing":{"input_cost_per_token":4},
+		"placeholder":{"input_cost_per_token":4},"bad-price":{"input_cost_per_token":4}
+	}`)
+	svc.cfg.Pricing.FallbackFile = filepath.Join(t.TempDir(), "fallback.json")
+	require.NoError(t, os.WriteFile(svc.cfg.Pricing.FallbackFile, []byte(`{
+		"zeta":{"alias_of":"other"},"other":{"alias_of":"backup"},"backup":{"input_cost_per_token":2,"output_cost_per_token":8},
+		"child":{"input_cost_per_token":99},"placeholder":{"mode":"chat"}
+	}`), 0600))
+	data, _, err := svc.buildPricingData([]byte(`{
+		"other":{"alias_of":"gone"},"zeta":{"alias_of":"gone","output_cost_per_token":42},"child":{"alias_of":"zeta"},
+		"missing":{"alias_of":"gone","output_cost_per_token":10},
+		"placeholder":{"alias_of":"gone"},"bad-price":{"alias_of":"gone","output_cost_per_token":"bad"}
+	}`))
+	require.NoError(t, err, "child resolves through the recovered fallback and is a valid primary alias")
+	require.NotContains(t, data, "missing")
+	require.NotContains(t, data, "placeholder")
+	require.NotContains(t, data, "bad-price")
+	for _, key := range []string{"zeta", "child"} {
+		require.NotNil(t, data[key], key)
+		require.Equal(t, 4.0, data[key].InputCostPerToken)
+		require.Equal(t, 8.0, data[key].OutputCostPerToken)
+		require.Equal(t, tokenPriceOverrides{input: true}, data[key].priceOverrides)
+		require.Equal(t, "backup", data[key].aliasTarget)
+	}
+}
+
+func TestPricingAliasOrphanWarningsCompareDirectParent(t *testing.T) {
+	sink, restore := captureStructuredLog(t)
+	defer restore()
+	svc := newPricingServiceWithOverride(t, `{"drop":{"cache_read_input_token_cost":null}}`)
+	data, _, err := svc.buildPricingData([]byte(`{
+		"base":{"input_cost_per_token":1,"cache_read_input_token_cost":0.1,
+			"cache_read_input_token_cost_above_200k_tokens":0.2},
+		"drop":{"alias_of":"base"},"inherited":{"alias_of":"drop"},
+		"repeat":{"alias_of":"drop","cache_read_input_token_cost_above_200k_tokens":0.2},
+		"fixed":{"alias_of":"drop","cache_read_input_token_cost":0.1},
+		"again":{"alias_of":"fixed","cache_read_input_token_cost":0}
+	}`))
+	require.NoError(t, err)
+	require.Len(t, data, 6)
+	require.Zero(t, data["drop"].CacheReadInputTokenCost)
+	for _, key := range []string{"drop", "again"} {
+		require.True(t, sink.ContainsMessageAtLevel(key+"(cache_read_input_token_cost_above_200k_tokens)", "warn"), key)
+	}
+	for _, key := range []string{"base", "inherited", "repeat", "fixed"} {
+		require.False(t, sink.ContainsMessage(key+"(cache_read"), key)
+	}
+}
+
+func TestPricingAliasFallbackIndependentOfRootOrder(t *testing.T) {
+	for _, root := range []string{"a", "z"} {
+		t.Run(root, func(t *testing.T) {
+			svc := &PricingService{cfg: &config.Config{}}
+			svc.cfg.Pricing.FallbackFile = filepath.Join(t.TempDir(), "fallback.json")
+			require.NoError(t, os.WriteFile(svc.cfg.Pricing.FallbackFile, []byte(`{
+				"`+root+`":{"input_cost_per_token":7},
+				"i":{"input_cost_per_token":99},"j":{"input_cost_per_token":2}
+			}`), 0600))
+			data, _, err := svc.buildPricingData([]byte(`{
+				"` + root + `":{"alias_of":"b"},"b":{"alias_of":"c"},"c":{"alias_of":"d"},
+				"d":{"alias_of":"e"},"e":{"alias_of":"f"},"f":{"alias_of":"g"},
+				"g":{"alias_of":"h"},"h":{"alias_of":"i"},"i":{"alias_of":"j"},"j":{"alias_of":"gone"}
+			}`))
+			require.NoError(t, err)
+			require.Len(t, data, 10)
+			// j 补位后，b 到 j 恰好 8 跳。只有首节点超限，应使用自己的价卡。
+			for _, name := range []string{root, "b", "c", "d", "e", "f", "g", "h", "i", "j"} {
+				card := data[name]
+				require.NotNil(t, card, name)
+				wantPrice, wantTarget := 2.0, "j"
+				switch name {
+				case root:
+					wantPrice, wantTarget = 7, ""
+				case "j":
+					wantTarget = ""
+				}
+				if card.InputCostPerToken != wantPrice || card.aliasTarget != wantTarget {
+					t.Errorf("%s: got price %g, aliasTarget %q; want %g, %q", name, card.InputCostPerToken, card.aliasTarget, wantPrice, wantTarget)
+				}
+			}
+		})
+	}
+}
+
+func TestPricingAliasCycleFallback(t *testing.T) {
+	const cycle = `"b":{"alias_of":"c"},"c":{"alias_of":"b"}`
+	const cards = `"b":{"input_cost_per_token":2},"c":{"input_cost_per_token":99}`
+	load := func(t *testing.T, primary, fallback string) (map[string]*LiteLLMModelPricing, error) {
+		t.Helper()
+		svc := &PricingService{cfg: &config.Config{}}
+		svc.cfg.Pricing.FallbackFile = filepath.Join(t.TempDir(), "fallback.json")
+		require.NoError(t, os.WriteFile(svc.cfg.Pricing.FallbackFile, []byte("{"+fallback+"}"), 0600))
+		data, _, err := svc.buildPricingData([]byte("{" + primary + "}"))
+		return data, err
+	}
+
+	for _, root := range []string{"a", "z"} {
+		t.Run(root, func(t *testing.T) {
+			data, err := load(t, cycle+`,"`+root+`":{"alias_of":"c"}`, cards+`,"`+root+`":{"input_cost_per_token":7}`)
+			require.NoError(t, err)
+			require.Len(t, data, 3)
+			for _, tc := range []struct {
+				name   string
+				price  float64
+				target string
+			}{{"b", 2, ""}, {"c", 99, ""}, {root, 99, "c"}} {
+				card := data[tc.name]
+				require.NotNil(t, card, tc.name)
+				if card.InputCostPerToken != tc.price || card.aliasTarget != tc.target {
+					t.Errorf("%s: got price %g, aliasTarget %q; want %g, %q", tc.name, card.InputCostPerToken, card.aliasTarget, tc.price, tc.target)
+				}
+			}
+		})
+	}
+
+	t.Run("fallback alone cannot validate primary", func(t *testing.T) {
+		_, err := load(t, cycle, cards)
+		require.ErrorContains(t, err, "no valid pricing entries found")
+	})
+	t.Run("fallback cycle", func(t *testing.T) {
+		data, err := load(t, cycle+`,"ok":{"input_cost_per_token":1},"child":{"alias_of":"c"}`, cycle)
+		require.NoError(t, err)
+		require.Len(t, data, 1)
+		require.NotNil(t, data["ok"])
+	})
+	t.Run("fallback forms a new cycle with an ancestor", func(t *testing.T) {
+		data, err := load(t, cycle+`,"a":{"alias_of":"c"},"ok":{"input_cost_per_token":1}`,
+			`"a":{"input_cost_per_token":7},"b":{"input_cost_per_token":2},"c":{"alias_of":"a"}`)
+		require.NoError(t, err)
+		require.NotNil(t, data["a"])
+		require.NotNil(t, data["b"])
+		require.Equal(t, 7.0, data["a"].InputCostPerToken)
+		require.Equal(t, 2.0, data["b"].InputCostPerToken)
+		require.NotContains(t, data, "c", "a consumed fallback cannot be retried")
+	})
+	t.Run("missing fallback remains unavailable", func(t *testing.T) {
+		data, err := load(t, cycle+`,"ok":{"input_cost_per_token":1},"child":{"alias_of":"c"}`, `"b":{"input_cost_per_token":2}`)
+		require.NoError(t, err)
+		require.NotNil(t, data["b"])
+		require.Equal(t, 2.0, data["b"].InputCostPerToken)
+		require.NotContains(t, data, "c")
+		require.NotContains(t, data, "child")
+	})
 }

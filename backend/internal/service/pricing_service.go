@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -261,6 +262,7 @@ type tokenPriceOverrides struct {
 type LiteLLMModelPricing struct {
 	CacheCreationInputTokenCostExplicit bool `json:"-"`
 	priceOverrides                      tokenPriceOverrides
+	aliasTarget                         string  // 别名链终点，供计费层选择模型策略。
 	InputCostPerToken                   float64 `json:"input_cost_per_token"`
 	InputCostPerTokenPriority           float64 `json:"input_cost_per_token_priority"`
 	OutputCostPerToken                  float64 `json:"output_cost_per_token"`
@@ -713,39 +715,261 @@ func (s *PricingService) downloadPricingData() error {
 	return nil
 }
 
-// parsePricingData 解析价格数据（处理各种格式）
+// 保留原始字段，待目录、fallback 和 override-only 的键全部就绪后再展开别名。
+// 不能先转换成 LiteLLMModelPricing，否则显式零值、缺省字段和绝对阶梯价无法区分。
+type pricingCatalogEntry struct {
+	LiteLLMRawEntry
+	AliasOf       json.RawMessage `json:"alias_of"`
+	raw           json.RawMessage
+	overrides     tokenPriceOverrides
+	cycleRejected bool // 环成员没有可用回退，禁止沿已被其他补位断开的旧边继承价格。
+}
+
+func (e *pricingCatalogEntry) hasPrice() bool {
+	return e.InputCostPerToken != nil || e.OutputCostPerToken != nil || e.OutputCostPerImage != nil ||
+		e.OutputCostPerImageToken != nil || e.InputCostPerImageToken != nil
+}
+
+func (e *pricingCatalogEntry) hasAlias() bool {
+	return e.AliasOf != nil && !bytes.Equal(e.AliasOf, []byte("null"))
+}
+
+type pricingCatalog map[string]*pricingCatalogEntry
+
+// 每层先按模型打补丁再判断有效性。主目录无价的占位项仍允许 fallback 补齐。
+func (c pricingCatalog) addLayer(layer, overrides map[string]json.RawMessage) {
+	skipped := 0
+	for name, raw := range layer {
+		if name == "sample_spec" || c[name] != nil {
+			continue
+		}
+		var entry pricingCatalogEntry
+		if patch, ok := overrides[name]; ok {
+			if merged, valid := mergePricingOverrideEntry(raw, patch); valid {
+				raw = merged
+				entry.overrides = tokenPriceOverridesFromPatch(patch)
+			} else {
+				logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
+			}
+		}
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			skipped++
+			continue
+		}
+		if !entry.hasAlias() {
+			entry.AliasOf = nil
+		}
+		if entry.hasPrice() || entry.AliasOf != nil {
+			entry.raw = raw
+			c[name] = &entry
+		}
+	}
+	if skipped > 0 {
+		logger.LegacyPrintf("service.pricing", "[Pricing] Skipped %d invalid entries", skipped)
+	}
+}
+
+func (c pricingCatalog) targetName(raw json.RawMessage) (string, error) {
+	var target string
+	if err := json.Unmarshal(raw, &target); err != nil {
+		return "", fmt.Errorf("alias_of must be a string")
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", fmt.Errorf("empty alias_of")
+	}
+	if c[target] != nil {
+		return target, nil
+	}
+	// 多个仅大小写不同的键不能按 map 遍历顺序随机选价。
+	var found string
+	for key := range c {
+		if strings.EqualFold(key, target) {
+			if found != "" {
+				return "", fmt.Errorf("ambiguous target %q", target)
+			}
+			found = key
+		}
+	}
+	if found == "" {
+		return "", fmt.Errorf("missing target %q", target)
+	}
+	return found, nil
+}
+
+// 单次查价从当前模型独立计跳，超限或遇环时不返回截断路径。
+func (c pricingCatalog) aliasPath(name string) ([]string, error) {
+	const maxHops = 8
+	path := []string{name}
+	for c[name].AliasOf != nil {
+		if c[name].cycleRejected {
+			return nil, fmt.Errorf("unavailable cycle member %q", name)
+		}
+		if len(path) > maxHops {
+			return nil, fmt.Errorf("exceeds %d hops", maxHops)
+		}
+		target, err := c.targetName(c[name].AliasOf)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(path, target) {
+			return nil, fmt.Errorf("cycle at %q", target)
+		}
+		path = append(path, target)
+		name = target
+	}
+	return path, nil
+}
+
+// 候选调度按依赖后序遍历整条链，不能用单次查价的 8 跳上限截断下游。
+// 每个候选只消费一次。回退本身若仍是别名，先处理它的新依赖再返回上游。
+func (c pricingCatalog) recoverAliases(alternates pricingCatalog) {
+	roots := slices.Sorted(maps.Keys(alternates))
+	tryFallback := func(name string, reason error) bool {
+		candidate := alternates[name]
+		if candidate == nil {
+			return false
+		}
+		logger.LegacyPrintf("service.pricing", "[Pricing] Warning: primary alias %q failed: %v; trying fallback", name, reason)
+		c[name] = candidate
+		delete(alternates, name)
+		return true
+	}
+
+	done := make(map[string]bool)
+	inStack := make(map[string]int)
+	for _, root := range roots {
+		if done[root] {
+			continue
+		}
+		stack := []string{root}
+		for len(stack) > 0 {
+			last := len(stack) - 1
+			name := stack[last]
+			inStack[name] = last
+			if alias := c[name].AliasOf; alias != nil {
+				if target, err := c.targetName(alias); err == nil && !done[target] {
+					start, backEdge := inStack[target]
+					if !backEdge {
+						stack = append(stack, target)
+						continue
+					}
+
+					// 整个环同时失效，不能让某一成员借用另一成员的回退价。
+					cycleNodes := stack[start:]
+					for _, node := range cycleNodes {
+						delete(inStack, node)
+						if !tryFallback(node, fmt.Errorf("cycle at %q", target)) {
+							// 保留键位，防止大小写折叠改选其他模型。
+							c[node].cycleRejected = true
+							done[node] = true
+						}
+					}
+					stack = stack[:start]
+					if !done[target] {
+						stack = append(stack, target)
+					}
+					continue
+				}
+			}
+
+			if alternates[name] != nil {
+				if _, _, err := c.resolve(name); err != nil && tryFallback(name, err) {
+					continue
+				}
+			}
+			delete(inStack, name)
+			done[name] = true
+			stack = stack[:last]
+		}
+	}
+}
+
+func (c pricingCatalog) resolve(name string) (*pricingCatalogEntry, string, error) {
+	if c[name].AliasOf == nil {
+		return c[name], "", nil
+	}
+	path, err := c.aliasPath(name)
+	if err != nil {
+		return nil, "", err
+	}
+	name = path[len(path)-1]
+	chain := path[:len(path)-1]
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(c[name].raw, &fields); err != nil {
+		return nil, "", err
+	}
+	marks := c[name].overrides
+	for _, key := range slices.Backward(chain) {
+		node := c[key]
+		var patch map[string]json.RawMessage
+		if err := json.Unmarshal(node.raw, &patch); err != nil {
+			return nil, "", err
+		}
+		delete(patch, "alias_of")
+		maps.Copy(fields, patch)
+		// 溯源逐字段跟随胜出的值。目录自身显式给价时不继承目标的 override 标记。
+		if _, ok := patch["input_cost_per_token"]; ok {
+			marks.input = node.overrides.input
+		}
+		if _, ok := patch["output_cost_per_token"]; ok {
+			marks.output = node.overrides.output
+		}
+		if _, ok := patch["cache_read_input_token_cost"]; ok {
+			marks.cacheRead = node.overrides.cacheRead
+		}
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return nil, "", err
+	}
+	entry := &pricingCatalogEntry{raw: raw, overrides: marks}
+	if err := json.Unmarshal(raw, entry); err != nil {
+		return nil, "", err
+	}
+	if !entry.hasPrice() {
+		return nil, "", fmt.Errorf("no price after merging")
+	}
+	return entry, name, nil
+}
+
 func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModelPricing, error) {
-	// 首先解析为 map[string]json.RawMessage
 	var rawData map[string]json.RawMessage
 	if err := json.Unmarshal(body, &rawData); err != nil {
 		return nil, fmt.Errorf("parse raw JSON: %w", err)
 	}
-	rawData, priceOverrides := s.applyPricingOverrides(rawData)
+	overrides := s.loadPricingOverrideEntries()
+	catalog := make(pricingCatalog, len(rawData))
+	catalog.addLayer(rawData, overrides)
+	primary := maps.Clone(catalog)
+	alternates := s.mergeFallbackPricingData(catalog, overrides)
+	// 已声明但无效的主项不能拆出局部 override 充当独立价卡。
+	overrideOnly := maps.Clone(overrides)
+	for name := range overrideOnly {
+		if _, exists := rawData[name]; exists {
+			delete(overrideOnly, name)
+		}
+	}
+	catalog.addLayer(overrideOnly, overrides)
+	catalog.recoverAliases(alternates)
 
-	result := make(map[string]*LiteLLMModelPricing)
-	skipped := 0
-	var orphanCacheTiers, lopsidedLadders []string
-
-	for modelName, rawEntry := range rawData {
-		// 跳过 sample_spec 等文档条目
-		if modelName == "sample_spec" {
+	result := make(map[string]*LiteLLMModelPricing, len(catalog))
+	orphansByModel := make(map[string][]string)
+	var lopsidedLadders []string
+	hasPrimary := false
+	for modelName, original := range catalog {
+		entry, target, err := catalog.resolve(modelName)
+		if err != nil {
+			logger.LegacyPrintf("service.pricing", "[Pricing] Warning: alias %q skipped: %v", modelName, err)
 			continue
 		}
-
-		// 尝试解析每个条目
-		var entry LiteLLMRawEntry
-		if err := json.Unmarshal(rawEntry, &entry); err != nil {
-			skipped++
-			continue
-		}
-
-		// 只保留有有效价格的条目
-		if entry.InputCostPerToken == nil && entry.OutputCostPerToken == nil && entry.OutputCostPerImage == nil && entry.OutputCostPerImageToken == nil && entry.InputCostPerImageToken == nil {
-			continue
-		}
-
+		// 同名 fallback 补位不算主目录成功，仍由主目录提供的别名可以引用它。
+		hasPrimary = hasPrimary || primary[modelName] == original
+		rawEntry := entry.raw
 		pricing := &LiteLLMModelPricing{
-			priceOverrides:        priceOverrides[modelName],
+			priceOverrides:        entry.overrides,
+			aliasTarget:           target,
 			LiteLLMProvider:       entry.LiteLLMProvider,
 			Mode:                  entry.Mode,
 			SupportsPromptCaching: entry.SupportsPromptCaching,
@@ -811,25 +1035,25 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 			entry.LongContextOutputCostMultiplier != nil
 		if !hasExplicitLongContext {
 			deriveLongContextFromAboveTierFields(rawEntry, pricing)
-			if isLopsidedLongContextLadder(pricing) {
+			if isLopsidedLongContextLadder(pricing) && (target == "" ||
+				bytes.Contains(original.raw, []byte(`"input_cost_per_token`)) ||
+				bytes.Contains(original.raw, []byte(`"output_cost_per_token`))) {
 				lopsidedLadders = append(lopsidedLadders, fmt.Sprintf("%s(input x%.2f, output x%.2f)", modelName,
 					pricing.LongContextInputCostMultiplier, pricing.LongContextOutputCostMultiplier))
 			}
 		}
 		if orphans := orphanCacheTierFields(rawEntry); len(orphans) > 0 {
-			orphanCacheTiers = append(orphanCacheTiers, modelName+"("+strings.Join(orphans, ",")+")")
+			orphansByModel[modelName] = orphans
 		}
 
 		result[modelName] = pricing
 	}
 
-	if skipped > 0 {
-		logger.LegacyPrintf("service.pricing", "[Pricing] Skipped %d invalid entries", skipped)
-	}
-	warnOrphanCacheTierFields(orphanCacheTiers)
+	warnIneffectivePricingOverrides(result, overrides)
+	warnOrphanCacheTierFields(catalog.newOrphanCacheTiers(orphansByModel))
 	warnLopsidedLongContextLadders(lopsidedLadders)
 
-	if len(result) == 0 {
+	if !hasPrimary {
 		return nil, fmt.Errorf("no valid pricing entries found")
 	}
 
@@ -968,6 +1192,25 @@ func orphanCacheTierFields(rawEntry json.RawMessage) []string {
 	return orphans
 }
 
+// 完成全部解析后再与直接父节点比较，保留每层完整异常集合，避免受 map 顺序影响。
+// 删除或清零基础价也会引入新异常，即使 above 字段完全继承自父节点。
+func (c pricingCatalog) newOrphanCacheTiers(orphans map[string][]string) []string {
+	var entries []string
+	for name, fields := range orphans {
+		if alias := c[name].AliasOf; alias != nil {
+			if parent, err := c.targetName(alias); err == nil {
+				fields = slices.DeleteFunc(slices.Clone(fields), func(key string) bool {
+					return slices.Contains(orphans[parent], key)
+				})
+			}
+		}
+		if len(fields) > 0 {
+			entries = append(entries, name+"("+strings.Join(fields, ",")+")")
+		}
+	}
+	return entries
+}
+
 // warnOrphanCacheTierFields 对带 cache 侧 above 档却没有基础价的条目打 WARN：
 // 该缓存分项按 0 计费，目录或 pricing.override_file 补上基础价即可消除。
 func warnOrphanCacheTierFields(entries []string) {
@@ -980,32 +1223,6 @@ func warnOrphanCacheTierFields(entries []string) {
 		entries = append(entries[:20], "...")
 	}
 	logger.LegacyPrintf("service.pricing", "[Pricing] Warning: %d model(s) carry cache above-tier prices without a base cache price; that cache item bills at $0 until the catalog/override supplies the base: %s", total, strings.Join(entries, ", "))
-}
-
-// applyPricingOverrides 把 override 文件的条目逐字段修补进原始目录数据。目录与回退
-// 文件的解析都经过 parsePricingData，因此 override 是最高优先级的数据源。这里只修补
-// 已存在的条目：目录/回退里都没有的模型由 mergeOverrideOnlyModels 在两层数据合并后
-// 统一并入——若在此处抢先建条目，纯 override 条目会挡住回退文件中同名完整条目的合并。
-func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) (map[string]json.RawMessage, map[string]tokenPriceOverrides) {
-	overrides := s.loadPricingOverrideEntries()
-	if len(overrides) == 0 {
-		return rawData, nil
-	}
-	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
-	for name, patch := range overrides {
-		base, ok := rawData[name]
-		if !ok {
-			continue
-		}
-		merged, valid := mergePricingOverrideEntry(base, patch)
-		if !valid {
-			logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
-			continue
-		}
-		rawData[name] = merged
-		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
-	}
-	return rawData, priceOverrides
 }
 
 func tokenPriceOverridesFromPatch(patch json.RawMessage) tokenPriceOverrides {
@@ -1047,75 +1264,33 @@ func (s *PricingService) loadPricingOverrideEntries() map[string]json.RawMessage
 	return entries
 }
 
-// mergePricingOverrideEntry 在 JSON 字段层浅合并：patch 字段覆盖 base 同名字段，
-// 值为 null 的 patch 字段从结果中删除，base 为空时结果即 patch 本身。
-// patch 不是 JSON 对象时返回 ok=false。
+// 用 JSON 原始值浅合并，保留 null 作为删除标记。别名展开时不能让目标的同名
+// 字段重新出现；解码到新价卡时 null 与未设置等价，alias_of:null 则直接解绑。
 func mergePricingOverrideEntry(base, patch json.RawMessage) (json.RawMessage, bool) {
-	var patchFields map[string]any
+	var patchFields, merged map[string]json.RawMessage
 	if err := json.Unmarshal(patch, &patchFields); err != nil || patchFields == nil {
 		return nil, false
 	}
-	merged := make(map[string]any, len(patchFields))
-	if len(base) > 0 {
-		// base 非对象时忽略，仅以 patch 为准。
-		if err := json.Unmarshal(base, &merged); err != nil {
-			merged = make(map[string]any, len(patchFields))
-		}
+	if err := json.Unmarshal(base, &merged); err != nil || merged == nil {
+		return patch, true
 	}
-	for k, v := range patchFields {
-		if v == nil {
-			delete(merged, k)
-			continue
-		}
-		merged[k] = v
-	}
+	maps.Copy(merged, patchFields)
 	out, err := json.Marshal(merged)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
+	return out, err == nil
 }
 
-// mergeOverrideOnlyModels 把 override 中目录/回退两层都不存在的模型作为独立条目并入
-// （条目须自带价格字段才能通过有效性过滤），并对最终仍未生效的条目打 WARN：
-// 模型名拼错、或纯补丁条目落在不存在的模型上时会被静默丢弃，让"已改价/已关阶梯"
-// 的运营预期与实际计费脱节，这里是唯一的哨兵。
-func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPricing) map[string]*LiteLLMModelPricing {
-	overrides := s.loadPricingOverrideEntries()
-	if len(overrides) == 0 {
-		return data
-	}
-	if data == nil {
-		data = make(map[string]*LiteLLMModelPricing)
-	}
-	leftover := make(map[string]json.RawMessage)
-	for name, patch := range overrides {
-		if _, ok := data[name]; !ok {
-			leftover[name] = patch
-		}
-	}
-	if len(leftover) == 0 {
-		return data
-	}
-	// 复用主解析路径（含 above_XXXk 折算与有效性过滤）；applyPricingOverrides
-	// 对已存在条目做的自我修补是幂等的，不会二次改值。
-	if body, err := json.Marshal(leftover); err == nil {
-		if parsed, err := s.parsePricingData(body); err == nil {
-			maps.Copy(data, parsed)
-		}
-	}
+func warnIneffectivePricingOverrides(data map[string]*LiteLLMModelPricing, overrides map[string]json.RawMessage) {
 	var missing []string
-	for name := range leftover {
+	for name := range overrides {
 		if _, ok := data[name]; !ok {
 			missing = append(missing, name)
 		}
 	}
 	if len(missing) == 0 {
-		return data
+		return
 	}
 	sort.Strings(missing)
 	logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override had no effect for %d model(s): %s (unknown model name, or patch-only entry without price fields)", len(missing), strings.Join(missing, ", "))
-	return data
 }
 
 // buildPricingData 解析目录正文并依次叠加 fallback、override 两层，返回合并结果与
@@ -1127,8 +1302,6 @@ func (s *PricingService) buildPricingData(body []byte) (map[string]*LiteLLMModel
 	if err != nil {
 		return nil, "", err
 	}
-	data = s.mergeFallbackPricingData(data)
-	data = s.mergeOverrideOnlyModels(data)
 	return data, fingerprint, nil
 }
 
@@ -1166,35 +1339,39 @@ func (s *PricingService) loadPricingData(filePath string) error {
 	return nil
 }
 
-func (s *PricingService) mergeFallbackPricingData(data map[string]*LiteLLMModelPricing) map[string]*LiteLLMModelPricing {
-	if data == nil {
-		data = make(map[string]*LiteLLMModelPricing)
-	}
+func (s *PricingService) mergeFallbackPricingData(catalog pricingCatalog, overrides map[string]json.RawMessage) pricingCatalog {
 	if s == nil || s.cfg == nil || strings.TrimSpace(s.cfg.Pricing.FallbackFile) == "" {
-		return data
+		return nil
 	}
-	fallbackBody, err := os.ReadFile(s.cfg.Pricing.FallbackFile)
+	body, err := os.ReadFile(strings.TrimSpace(s.cfg.Pricing.FallbackFile))
 	if err != nil {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Fallback merge skipped: %v", err)
-		return data
+		return nil
 	}
-	fallbackData, err := s.parsePricingData(fallbackBody)
-	if err != nil {
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(body, &entries); err != nil {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Fallback merge parse skipped: %v", err)
-		return data
+		return nil
 	}
-	merged := 0
-	for modelName, pricing := range fallbackData {
-		if _, ok := data[modelName]; ok {
-			continue
+	// 只有主目录别名可能在跨层解析时才失效。同名回退候选必须自带价格或引用，
+	// 不允许无价占位项仅凭局部 override 补位，也不混入主项的残缺字段。
+	candidates := make(map[string]json.RawMessage)
+	for name, raw := range entries {
+		if primary := catalog[name]; primary != nil && primary.AliasOf != nil {
+			var base pricingCatalogEntry
+			if json.Unmarshal(raw, &base) == nil && (base.hasPrice() || base.hasAlias()) {
+				candidates[name] = raw
+			}
 		}
-		data[modelName] = pricing
-		merged++
 	}
-	if merged > 0 {
+	alternates := make(pricingCatalog, len(candidates))
+	alternates.addLayer(candidates, overrides)
+	before := len(catalog)
+	catalog.addLayer(entries, overrides)
+	if merged := len(catalog) - before; merged > 0 {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Merged %d fallback-only models", merged)
 	}
-	return data
+	return alternates
 }
 
 // warnDroppedLongContextLadders 对比新旧目录数据：原本带长上下文阶梯的条目在新数据里
